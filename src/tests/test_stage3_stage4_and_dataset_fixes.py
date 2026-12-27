@@ -34,6 +34,12 @@ from build_validated_panel_dataset import (
     extract_series_id,
 )
 from train_panel_detector import evaluate_coco_predictions
+from batch_qwen_boxes_teacher import (
+    parse_boxes_from_response,
+    export_teacher_records,
+    resolve_image_path,
+    _normalize_key,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -293,3 +299,36 @@ def test_coco_panel_evaluator_perfect_and_imperfect():
     res_noisy = evaluate_coco_predictions(gt, noisy_preds)
     assert res_noisy["exact_count_acc"] == 0.0
     assert 0.0 < res_noisy["AP50"] < 1.0
+
+
+def test_batch_qwen_teacher_parse_export_and_silver_merge(tmp_path):
+    # Parse both dict and wrapped response payloads
+    resp = {"panels": [{"panel_number": 1, "box_2d": [50, 50, 450, 480]}, {"panel_number": 2, "box_2d": [500, 50, 950, 950]}]}
+    boxes = parse_boxes_from_response(resp, width=1000, height=1500)
+    assert len(boxes) == 2
+    assert np.isclose(boxes[0][0], 50.0) and np.isclose(boxes[0][2], 430.0)
+
+    # Normalized fallback path lookup
+    exact = {"CalibreComics_extracted/BookA/p001.jpg": "E:/BookA/p001.jpg"}
+    norm = {_normalize_key("CalibreComics_extracted/BookA/p001.jpg"): "E:/BookA/p001.jpg"}
+    assert resolve_image_path("BookA/p001", "", exact, norm) == "E:/BookA/p001.jpg"
+
+    # Export JSONL + merge with Silver parquet (filters out bad/failed rows)
+    jsonl_path = tmp_path / "teacher_results.jsonl"
+    recs = [
+        {"canonical_id": "BookT/p001", "series_id": "bookt", "image_path": "E:/BookT/p001.jpg", "width": 1000, "height": 1500, "model": "qwen4", "status": "success", "boxes_xywh": boxes},
+        {"canonical_id": "BookT/p002", "series_id": "bookt", "image_path": "E:/BookT/p002.jpg", "width": 1000, "height": 1500, "model": "qwen4", "status": "error", "boxes_xywh": []},
+    ]
+    jsonl_path.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    silver_pq = tmp_path / "silver.parquet"
+    pd.DataFrame([{
+        "canonical_id": "BookS/p001", "series_id": "books", "image_path": "E:/BookS/p001.jpg",
+        "width": 1000, "height": 1500, "num_panels": 1, "min_iou": 0.9, "mean_iou": 0.9,
+        "yolo_labels": "0 0.5 0.5 0.8 0.8",
+    }]).to_parquet(silver_pq, index=False)
+
+    stats = export_teacher_records(jsonl_path, tmp_path, merge_silver_parquet=str(silver_pq))
+    assert stats["kept"] == 1 and stats["rejected"] == 1 and stats["merged_train_rows"] == 2
+    assert (tmp_path / "teacher_boxes_coco.json").is_file()
+    assert (tmp_path / "combined_train.parquet").is_file()
