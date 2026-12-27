@@ -124,11 +124,14 @@ class PanelSequenceTransformer(nn.Module):
     
     def forward(self, 
                 panel_embeddings: torch.Tensor,
-                panel_mask: Optional[torch.Tensor] = None) -> Tuple[torch.Tensor, torch.Tensor]:
+                panel_mask: Optional[torch.Tensor] = None,
+                use_pos_encoding: bool = True) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
             panel_embeddings: (B, N, D) panel embeddings from Stage 3
             panel_mask: (B, N) binary mask for valid panels (1 = valid, 0 = padding)
+            use_pos_encoding: If False, skip sinusoidal positional encoding
+                (used for permutation-invariant reading order prediction).
             
         Returns:
             contextualized_panels: (B, N, D) contextualized panel embeddings
@@ -136,8 +139,8 @@ class PanelSequenceTransformer(nn.Module):
         """
         B, N, D = panel_embeddings.shape
         
-        # Add positional encoding
-        x = self.pos_encoder(panel_embeddings)  # (B, N, D)
+        # Add positional encoding unless disabled (e.g. shuffled reading-order task)
+        x = self.pos_encoder(panel_embeddings) if use_pos_encoding else panel_embeddings  # (B, N, D)
         
         # Create attention mask for transformer
         # Shape: (B, N) where True = masked (padding), False = not masked (valid)
@@ -466,6 +469,8 @@ class Stage4SequenceModel(nn.Module):
             dropout=dropout,
             max_panels=max_panels
         )
+        # Learnable [MASK] token for masked panel picking through the transformer
+        self.mask_token = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
         
         # Task heads
         self.panel_picking_head = PanelPickingHead(d_model)
@@ -478,11 +483,13 @@ class Stage4SequenceModel(nn.Module):
     
     def forward(self, 
                 panel_embeddings: torch.Tensor,
-                panel_mask: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
+                panel_mask: Optional[torch.Tensor] = None,
+                use_pos_encoding: bool = True) -> Dict[str, torch.Tensor]:
         """
         Args:
             panel_embeddings: (B, N, D) panel embeddings from Stage 3
             panel_mask: (B, N) binary mask for valid panels
+            use_pos_encoding: Whether to apply sinusoidal positional encodings
             
         Returns:
             Dictionary containing:
@@ -492,7 +499,8 @@ class Stage4SequenceModel(nn.Module):
         # Process sequence through transformer
         contextualized_panels, strip_embedding = self.sequence_transformer(
             panel_embeddings,
-            panel_mask
+            panel_mask,
+            use_pos_encoding=use_pos_encoding
         )
         
         return {

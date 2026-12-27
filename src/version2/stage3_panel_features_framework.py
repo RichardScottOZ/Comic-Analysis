@@ -381,12 +381,15 @@ class AdaptiveFusion(nn.Module):
         
         # Default mask: all modalities present
         if modality_mask is None:
-            modality_mask = torch.ones(B, 3, device=vision_feats.device)
+            modality_mask = torch.ones(B, 3, device=vision_feats.device, dtype=vision_feats.dtype)
+        else:
+            modality_mask = modality_mask.to(device=vision_feats.device, dtype=vision_feats.dtype)
         
-        # Normalize each modality
-        v_norm = self.norm_vision(vision_feats)
-        t_norm = self.norm_text(text_feats)
-        c_norm = self.norm_comp(comp_feats)
+        # Normalize each modality and strictly zero out unavailable modalities
+        # BEFORE computing gate logits so missing inputs cannot perturb gates.
+        v_norm = self.norm_vision(vision_feats) * modality_mask[:, 0:1]
+        t_norm = self.norm_text(text_feats) * modality_mask[:, 1:2]
+        c_norm = self.norm_comp(comp_feats) * modality_mask[:, 2:3]
         
         # Compute gate weights
         if self.use_modality_indicators:
@@ -399,21 +402,34 @@ class AdaptiveFusion(nn.Module):
         
         # Mask out unavailable modalities (set to very negative value)
         # Use -1e4 to avoid numerical instability while ensuring masked values are ignored
-        gate_logits = gate_logits + (1 - modality_mask) * (-1e4)
-        
-        # Compute gate weights
-        gate_weights = F.softmax(gate_logits, dim=-1)  # (B, 3)
-        
+        modality_mask = modality_mask.to(dtype=gate_logits.dtype)
+        mask_sum = modality_mask.sum(dim=-1, keepdim=True)
+        has_any = mask_sum > 0
+
+        gate_logits = gate_logits + (1.0 - modality_mask) * (-1e4)
+
+        # Compute gate weights strictly over available modalities
+        gate_weights = F.softmax(gate_logits, dim=-1) * modality_mask
+        gate_denom = gate_weights.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+        gate_weights = torch.where(has_any, gate_weights / gate_denom, torch.zeros_like(gate_weights))
+
         # Fused representation (weighted sum)
-        fused = (gate_weights[:, 0:1] * v_norm + 
-                gate_weights[:, 1:2] * t_norm + 
-                gate_weights[:, 2:3] * c_norm)
-        
-        # Add residual connection to preserve some of each modality
-        # This prevents complete override
-        residual = (v_norm + t_norm + c_norm) / 3.0
+        fused = (gate_weights[:, 0:1] * v_norm +
+                 gate_weights[:, 1:2] * t_norm +
+                 gate_weights[:, 2:3] * c_norm)
+
+        # Masked residual connection: average ONLY present modalities so missing
+        # or all-zero dummy inputs never leak into fused embeddings.
+        masked_sum = (modality_mask[:, 0:1] * v_norm +
+                      modality_mask[:, 1:2] * t_norm +
+                      modality_mask[:, 2:3] * c_norm)
+        residual = torch.where(
+            has_any,
+            masked_sum / mask_sum.clamp(min=1.0),
+            torch.zeros_like(masked_sum)
+        )
         fused = fused + self.residual_weight * residual
-        
+
         return fused
 
 

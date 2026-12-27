@@ -74,10 +74,12 @@ def main(args):
         image_map=image_map,
         vlm_cache_dir=args.vlm_cache_dir,
         pss_labels_path=args.pss_labels,
+        max_text_length=args.max_text_length,
         image_size=args.image_size,
         max_panels_per_page=args.max_panels,
         only_narrative=True,
-        limit=args.limit
+        limit=args.limit,
+        preserve_aspect_ratio=not args.no_letterbox,
     )
 
     total_samples = len(dataset)
@@ -163,6 +165,8 @@ def main(args):
 
             flat_embeddings = model(flat_batch)
             panel_embeddings = flat_embeddings.view(B, N, -1)
+            # Zero out invalid / padded slots explicitly so downstream pooling never sees noise
+            panel_embeddings = panel_embeddings * batch['panel_mask'].to(device).unsqueeze(-1).float()
 
             emb_np = panel_embeddings.cpu().numpy()
             mask_np = batch['panel_mask'].cpu().numpy()
@@ -216,6 +220,9 @@ if __name__ == "__main__":
     parser.add_argument('--freeze_backbones', action='store_true')
     parser.add_argument('--image_size', type=int, default=224)
     parser.add_argument('--max_panels', type=int, default=16)
+    parser.add_argument('--max_text_length', type=int, default=256)
+    parser.add_argument('--no_letterbox', action='store_true',
+                        help="Disable aspect-ratio-preserving letterbox padding")
 
     # Output
     parser.add_argument('--output_zarr', type=str, default="stage3_embeddings_vlm.zarr")

@@ -22,6 +22,25 @@ from typing import Dict, List, Optional, Tuple
 import random
 
 
+def extract_book_id(canonical_id: str) -> str:
+    """Extract top-level comic book/series key from canonical_id for leakage-free splits."""
+    cid = str(canonical_id).replace('\\', '/').strip('/')
+    parts = cid.split('/')
+    return parts[0] if parts else cid
+
+
+def split_metadata_by_book(metadata: List[Dict], val_ratio: float = 0.05, seed: int = 42) -> Tuple[List[Dict], List[Dict]]:
+    """Split Stage 4 metadata strictly at the book/series level (zero page leakage)."""
+    books = sorted({extract_book_id(item.get('canonical_id', '')) for item in metadata})
+    rng = random.Random(seed)
+    rng.shuffle(books)
+    n_val = max(1, int(round(len(books) * val_ratio))) if len(books) > 1 else 0
+    val_books = set(books[:n_val])
+    train_meta = [m for m in metadata if extract_book_id(m.get('canonical_id', '')) not in val_books]
+    val_meta = [m for m in metadata if extract_book_id(m.get('canonical_id', '')) in val_books]
+    return train_meta, val_meta
+
+
 class Stage4SequenceDataset(Dataset):
     """
     Dataset for Stage 4 sequence modeling tasks.
@@ -42,19 +61,21 @@ class Stage4SequenceDataset(Dataset):
     
     def __init__(self,
                  embeddings_path: str,
-                 metadata_path: str,
+                 metadata_path: Optional[str] = None,
                  min_panels: int = 3,
                  max_panels: int = 16,
                  task_weights: Optional[Dict[str, float]] = None,
-                 num_candidates: int = 5):
+                 num_candidates: int = 5,
+                 metadata_list: Optional[List[Dict]] = None):
         """
         Args:
             embeddings_path: Path to panel_embeddings.zarr
-            metadata_path: Path to metadata.json
+            metadata_path: Path to metadata.json (optional if metadata_list is passed)
             min_panels: Minimum panels per sequence
             max_panels: Maximum panels per sequence
             task_weights: Weights for sampling different tasks
             num_candidates: Number of candidates for discriminative tasks
+            metadata_list: Pre-loaded/pre-split metadata list
         """
         self.min_panels = min_panels
         self.max_panels = max_panels
@@ -64,19 +85,21 @@ class Stage4SequenceDataset(Dataset):
         self.embeddings = zarr.open(embeddings_path, mode='r')
         
         # Load metadata
-        with open(metadata_path, 'r') as f:
-            self.metadata = json.load(f)
+        if metadata_list is not None:
+            self.metadata = metadata_list
+        else:
+            if not metadata_path:
+                raise ValueError("Provide either metadata_path or metadata_list")
+            with open(metadata_path, 'r', encoding='utf-8') as f:
+                self.metadata = json.load(f)
         
-        # Default task weights (uniform if not provided)
+        # Default task weights: ONLY implemented tasks so 0% of batches are wasted no-ops
         if task_weights is None:
             self.task_weights = {
                 'panel_picking': 1.0,
-                'character_coherence': 0.5,
                 'visual_closure': 0.8,
                 'text_closure': 0.8,
-                'caption_relevance': 0.5,
-                'text_cloze': 1.0,
-                'reading_order': 0.7
+                'reading_order': 1.0
             }
         else:
             self.task_weights = task_weights
@@ -131,45 +154,64 @@ class Stage4SequenceDataset(Dataset):
         emb = self.embeddings['panel_embeddings'][sequence_index, :num_panels, :]
         return emb
     
+    def _sample_cross_page_negatives(self, current_seq_idx: int, count: int) -> List[np.ndarray]:
+        """Sample distinct distractor panels from other pages (harder & avoids duplicate candidates)."""
+        negs: List[np.ndarray] = []
+        n_seqs = len(self.sequences)
+        if n_seqs <= 1 or count <= 0:
+            return negs
+        attempts = 0
+        while len(negs) < count and attempts < count * 6:
+            attempts += 1
+            other = self.sequences[random.randrange(n_seqs)]
+            if other['sequence_index'] == current_seq_idx or other['num_panels'] <= 0:
+                continue
+            p_idx = random.randrange(other['num_panels'])
+            neg_emb = np.asarray(
+                self.embeddings['panel_embeddings'][other['sequence_index'], p_idx, :],
+                dtype=np.float32
+            )
+            negs.append(neg_emb)
+        return negs
+
     def _create_panel_picking_sample(self, 
                                      panel_embeddings: np.ndarray,
-                                     num_panels: int) -> Dict:
+                                     num_panels: int,
+                                     current_seq_idx: int = -1) -> Dict:
         """
         Create a panel picking task sample.
         
-        Randomly mask one panel and create candidates including the correct one.
+        Randomly mask one panel and build a mix of hard in-page distractors
+        plus cross-page distractors (never duplicating candidates).
         """
-        # Need at least 2 panels for this task
         if num_panels < 2:
             return None
         
-        # Randomly select position to mask
         mask_pos = random.randint(0, num_panels - 1)
-        
-        # Get correct panel
         correct_panel = panel_embeddings[mask_pos]
-        
-        # Create candidate pool (correct + random negatives)
         candidates = [correct_panel]
+        needed = self.num_candidates - 1
         
-        # Sample random negatives from other positions
+        # Mix up to 2 hard in-page negatives + cross-page negatives
         other_positions = [i for i in range(num_panels) if i != mask_pos]
-        if len(other_positions) >= self.num_candidates - 1:
-            neg_positions = random.sample(other_positions, self.num_candidates - 1)
-        else:
-            # If not enough panels, repeat some
-            neg_positions = random.choices(other_positions, k=self.num_candidates - 1)
-        
-        for pos in neg_positions:
+        n_inpage = min(len(other_positions), max(1, needed // 2))
+        for pos in random.sample(other_positions, n_inpage):
             candidates.append(panel_embeddings[pos])
         
-        # Shuffle candidates and track correct position
+        remaining = needed - (len(candidates) - 1)
+        if remaining > 0:
+            cross_negs = self._sample_cross_page_negatives(current_seq_idx, remaining)
+            candidates.extend(cross_negs)
+        
+        # Final fallback only if single-sequence dataset
+        while len(candidates) < self.num_candidates:
+            candidates.append(panel_embeddings[random.choice(other_positions)])
+        
         candidate_pairs = list(enumerate(candidates))
         random.shuffle(candidate_pairs)
         correct_idx = [i for i, (orig_idx, _) in enumerate(candidate_pairs) if orig_idx == 0][0]
         candidates = [emb for _, emb in candidate_pairs]
         
-        # Create context (all panels except masked)
         if mask_pos == 0:
             context_panels = panel_embeddings[1:]
         elif mask_pos == num_panels - 1:
@@ -180,15 +222,11 @@ class Stage4SequenceDataset(Dataset):
                 panel_embeddings[mask_pos+1:]
             ], axis=0)
         
-        # Context embedding (mean of surrounding panels)
-        if len(context_panels) > 0:
-            context_embedding = context_panels.mean(axis=0)
-        else:
-            # Fallback: use the correct panel itself as context (shouldn't happen with >=2 panels)
-            context_embedding = correct_panel
+        context_embedding = context_panels.mean(axis=0) if len(context_panels) > 0 else correct_panel
         
         return {
             'mask_position': mask_pos,
+            'num_panels': num_panels,
             'context_embedding': context_embedding,
             'candidates': np.stack(candidates, axis=0),
             'correct_idx': correct_idx
@@ -197,49 +235,40 @@ class Stage4SequenceDataset(Dataset):
     def _create_closure_sample(self,
                                panel_embeddings: np.ndarray,
                                num_panels: int,
-                               closure_type: str = 'visual') -> Dict:
+                               closure_type: str = 'visual',
+                               current_seq_idx: int = -1) -> Dict:
         """
-        Create visual or text closure task sample.
-        
-        Select a split point and predict continuation.
+        Create visual or text closure task sample with mixed in-page + cross-page negatives.
         """
-        # Need at least 4 panels for this task (2 before, 1 target, 1 after for negatives)
         if num_panels < 4:
             return None
         
-        # Split point (need at least 2 panels before and at least 1 after)
         split_pos = random.randint(2, num_panels - 2)
-        
-        # Preceding panels
         preceding = panel_embeddings[:split_pos]
-        
-        # Correct continuation
         correct_panel = panel_embeddings[split_pos]
-        
-        # Create candidates
         candidates = [correct_panel]
+        needed = self.num_candidates - 1
         
-        # Sample negatives from later panels
         later_positions = list(range(split_pos + 1, num_panels))
-        if len(later_positions) == 0:
-            # Fallback: use earlier panels as negatives
-            later_positions = list(range(max(0, split_pos - self.num_candidates), split_pos))
-        
-        if len(later_positions) >= self.num_candidates - 1:
-            neg_positions = random.sample(later_positions, self.num_candidates - 1)
-        else:
-            neg_positions = random.choices(later_positions, k=self.num_candidates - 1)
-        
-        for pos in neg_positions:
+        n_inpage = min(len(later_positions), max(1, needed // 2))
+        for pos in random.sample(later_positions, n_inpage):
             candidates.append(panel_embeddings[pos])
         
-        # Shuffle
+        remaining = needed - (len(candidates) - 1)
+        if remaining > 0:
+            candidates.extend(self._sample_cross_page_negatives(current_seq_idx, remaining))
+        
+        fallback_pool = [i for i in range(num_panels) if i != split_pos]
+        while len(candidates) < self.num_candidates:
+            candidates.append(panel_embeddings[random.choice(fallback_pool)])
+        
         candidate_pairs = list(enumerate(candidates))
         random.shuffle(candidate_pairs)
         correct_idx = [i for i, (orig_idx, _) in enumerate(candidate_pairs) if orig_idx == 0][0]
         candidates = [emb for _, emb in candidate_pairs]
         
         return {
+            'split_position': split_pos,
             'preceding_panels': preceding,
             'candidates': np.stack(candidates, axis=0),
             'correct_idx': correct_idx,
@@ -330,15 +359,18 @@ class Stage4SequenceDataset(Dataset):
             
             # Create task sample
             if task_type == 'panel_picking':
-                task_data = self._create_panel_picking_sample(panel_embeddings, num_panels)
+                task_data = self._create_panel_picking_sample(
+                    panel_embeddings, num_panels, current_seq_idx=sequence['sequence_index']
+                )
             elif task_type in ['visual_closure', 'text_closure']:
                 closure_type = 'visual' if task_type == 'visual_closure' else 'text'
-                task_data = self._create_closure_sample(panel_embeddings, num_panels, closure_type)
+                task_data = self._create_closure_sample(
+                    panel_embeddings, num_panels, closure_type, current_seq_idx=sequence['sequence_index']
+                )
             elif task_type == 'reading_order':
                 task_data = self._create_reading_order_sample(panel_embeddings, num_panels)
             else:
-                # For other tasks, return basic data
-                task_data = {}
+                task_data = None
         
         # Safety check: if task_data is None, use reading order as fallback
         if task_data is None:

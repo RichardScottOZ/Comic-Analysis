@@ -26,7 +26,7 @@ wheels/
 .installed.cfg
 *.egg
 
-koo# Virtual environments
+# Virtual environments
 venv/
 env/
 ENV/
@@ -98,3 +98,23 @@ checkpoints/
 precomputed/
 output/
 data/books/
+
+# Local experiments, scratch outputs, large data & binaries
+local_test_output/
+manifests/
+runs/
+data/validated_panel_dataset*/
+llama-b7616-bin-win-cuda-12.4-x64/
+llama-b7616-bin-win-cuda-12.4-x64.zip
+openrouter-activity-*.csv
+openrouter_activity_*.csv
+*.parquet
+viz_*.jpg
+visualized_*.jpg
+full_analysis_*.json
+full_analysis_viz_*.jpg
+grounding_output_*.json
+grounding_viz_*.jpg
+stage3_*metadata*.json
+stage4_*metadata*.json
+temp_*.json

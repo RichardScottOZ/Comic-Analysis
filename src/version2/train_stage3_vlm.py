@@ -91,7 +91,10 @@ class Stage3TrainingObjectives(nn.Module):
         sim_matrix = sim_matrix - sim_max.detach()
         exp_sim = torch.exp(sim_matrix) * (~eye).float()
         log_prob = sim_matrix - torch.log(exp_sim.sum(dim=1, keepdim=True) + 1e-6)
-        mean_log_prob_pos = (pos_mask * log_prob).sum(1) / (pos_mask.sum(1) + 1e-6)
+        has_pos = pos_mask.any(dim=1)
+        if not has_pos.any():
+            return torch.tensor(0.0, device=panel_embeddings.device)
+        mean_log_prob_pos = (pos_mask[has_pos] * log_prob[has_pos]).sum(1) / pos_mask[has_pos].sum(1).float()
         return -mean_log_prob_pos.mean()
 
     def reconstruction_loss(self, panel_embeddings, panel_mask):
@@ -129,7 +132,8 @@ class Stage3TrainingObjectives(nn.Module):
 
         logits = torch.mm(vision_emb, text_emb.t()) / self.temperature
         labels = torch.arange(vision_emb.shape[0], device=device)
-        return F.cross_entropy(logits, labels)
+        # Symmetric InfoNCE (Image->Text and Text->Image)
+        return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.t(), labels))
 
 
 # ============================================================================
@@ -168,10 +172,15 @@ def _make_epoch_loader(dataset, epoch, batch_size, num_workers, start_batch=0, s
 
 def train_epoch(model, objectives, dataloader, optimizer, device, epoch,
                 start_batch=0, total_batches=None,
-                save_every=0, checkpoint_dir=None, save_state_fn=None):
+                save_every=0, checkpoint_dir=None, save_state_fn=None,
+                contrastive_weight=0.1, reconstruction_weight=0.1,
+                modality_alignment_weight=1.0):
     model.train()
     objectives.train()
-    total_loss = 0
+    total_loss = 0.0
+    total_align = 0.0
+    total_contrast = 0.0
+    total_recon = 0.0
     n_batches = 0
     displayed_total = total_batches or len(dataloader) + start_batch
 
@@ -182,6 +191,10 @@ def train_epoch(model, objectives, dataloader, optimizer, device, epoch,
         batch = {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
         B, N = batch['panel_mask'].shape
 
+        if batch['panel_mask'].sum().item() == 0:
+            n_batches += 1
+            continue
+
         model_batch = {
             'images': batch['images'].view(B * N, 3, batch['images'].shape[-2], batch['images'].shape[-1]),
             'input_ids': batch['input_ids'].view(B * N, -1),
@@ -191,9 +204,12 @@ def train_epoch(model, objectives, dataloader, optimizer, device, epoch,
         }
 
         panel_embeddings = model(model_batch).view(B, N, -1)
-        loss = (1.0 * objectives.contrastive_loss(panel_embeddings, batch['panel_mask']) +
-                0.5 * objectives.reconstruction_loss(panel_embeddings, batch['panel_mask']) +
-                0.3 * objectives.modality_alignment_loss(model, batch))
+        l_contrast = objectives.contrastive_loss(panel_embeddings, batch['panel_mask']) if contrastive_weight > 0 else torch.tensor(0.0, device=device)
+        l_recon = objectives.reconstruction_loss(panel_embeddings, batch['panel_mask']) if reconstruction_weight > 0 else torch.tensor(0.0, device=device)
+        l_align = objectives.modality_alignment_loss(model, batch) if modality_alignment_weight > 0 else torch.tensor(0.0, device=device)
+        loss = (contrastive_weight * l_contrast +
+                reconstruction_weight * l_recon +
+                modality_alignment_weight * l_align)
 
         if loss.grad_fn is None:
             n_batches += 1
@@ -205,8 +221,15 @@ def train_epoch(model, objectives, dataloader, optimizer, device, epoch,
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
         total_loss += loss.item()
+        total_align += l_align.item()
+        total_contrast += l_contrast.item()
+        total_recon += l_recon.item()
         n_batches += 1
-        pbar.set_postfix({'loss': f"{loss.item():.4f}"})
+        pbar.set_postfix({
+            'loss': f"{loss.item():.4f}",
+            'align': f"{l_align.item():.3f}",
+            'ctr': f"{l_contrast.item():.3f}",
+        })
 
         # Mid-epoch checkpoint
         global_batch = start_batch + n_batches
@@ -214,16 +237,30 @@ def train_epoch(model, objectives, dataloader, optimizer, device, epoch,
             if save_state_fn:
                 save_state_fn(epoch, global_batch, total_loss / n_batches)
 
-    return {'loss': total_loss / n_batches if n_batches > 0 else 0}
+    denom = max(n_batches, 1)
+    return {
+        'loss': total_loss / denom,
+        'align_loss': total_align / denom,
+        'contrastive_loss': total_contrast / denom,
+        'reconstruction_loss': total_recon / denom,
+    }
 
 
 @torch.no_grad()
-def validate(model, objectives, dataloader, device):
+def validate(model, objectives, dataloader, device,
+             contrastive_weight=0.1, reconstruction_weight=0.1,
+             modality_alignment_weight=1.0):
     model.eval()
-    total_loss = 0
+    total_loss = 0.0
+    total_align = 0.0
+    total_contrast = 0.0
+    total_recon = 0.0
+    n_valid = 0
     for batch in tqdm(dataloader, desc="Validation"):
         batch = {k: v.to(device) if torch.is_tensor(v) else v for k, v in batch.items()}
         B, N = batch['panel_mask'].shape
+        if batch['panel_mask'].sum().item() == 0:
+            continue
         model_batch = {
             'images': batch['images'].view(B * N, 3, batch['images'].shape[-2], batch['images'].shape[-1]),
             'input_ids': batch['input_ids'].view(B * N, -1),
@@ -232,13 +269,24 @@ def validate(model, objectives, dataloader, device):
             'modality_mask': batch['modality_mask'].view(B * N, 3)
         }
         panel_embeddings = model(model_batch).view(B, N, -1)
-        loss = (objectives.contrastive_loss(panel_embeddings, batch['panel_mask']) +
-                0.5 * objectives.reconstruction_loss(panel_embeddings, batch['panel_mask']) +
-                0.3 * objectives.modality_alignment_loss(model, batch))
-        if loss.grad_fn is not None or loss.item() > 0:
-            total_loss += loss.item()
-    n = len(dataloader)
-    return {'loss': total_loss / n if n > 0 else 0}
+        l_contrast = objectives.contrastive_loss(panel_embeddings, batch['panel_mask']) if contrastive_weight > 0 else torch.tensor(0.0, device=device)
+        l_recon = objectives.reconstruction_loss(panel_embeddings, batch['panel_mask']) if reconstruction_weight > 0 else torch.tensor(0.0, device=device)
+        l_align = objectives.modality_alignment_loss(model, batch) if modality_alignment_weight > 0 else torch.tensor(0.0, device=device)
+        loss = (contrastive_weight * l_contrast +
+                reconstruction_weight * l_recon +
+                modality_alignment_weight * l_align)
+        total_loss += loss.item()
+        total_align += l_align.item()
+        total_contrast += l_contrast.item()
+        total_recon += l_recon.item()
+        n_valid += 1
+    denom = max(n_valid, 1)
+    return {
+        'loss': total_loss / denom,
+        'align_loss': total_align / denom,
+        'contrastive_loss': total_contrast / denom,
+        'reconstruction_loss': total_recon / denom,
+    }
 
 
 # ============================================================================
@@ -286,10 +334,12 @@ def main(args):
         image_map=image_map,
         vlm_cache_dir=args.vlm_cache_dir,
         pss_labels_path=args.train_pss_labels,
+        max_text_length=args.max_text_length,
         image_size=args.image_size,
         max_panels_per_page=args.max_panels,
         limit=args.limit,
-        shuffle_seed=args.shuffle_seed
+        shuffle_seed=args.shuffle_seed,
+        preserve_aspect_ratio=not args.no_letterbox,
     )
 
     val_labels = args.val_pss_labels if args.val_pss_labels else args.train_pss_labels
@@ -299,9 +349,11 @@ def main(args):
         image_map=image_map,
         vlm_cache_dir=args.vlm_cache_dir,
         pss_labels_path=val_labels,
+        max_text_length=args.max_text_length,
         image_size=args.image_size,
         max_panels_per_page=args.max_panels,
-        limit=val_limit
+        limit=val_limit,
+        preserve_aspect_ratio=not args.no_letterbox,
     )
 
     train_loader = DataLoader(
@@ -399,17 +451,40 @@ def main(args):
             total_batches=total_batches,
             save_every=args.save_every_n_batches,
             checkpoint_dir=str(ckpt_dir),
-            save_state_fn=lambda e, b, l: save_checkpoint(e, b, l)
+            save_state_fn=lambda e, b, l: save_checkpoint(e, b, l),
+            contrastive_weight=args.contrastive_weight,
+            reconstruction_weight=args.reconstruction_weight,
+            modality_alignment_weight=args.modality_alignment_weight,
         )
         start_batch = 0  # only applies to first resumed epoch
 
-        val_metrics = validate(model, objectives, val_loader, device)
+        val_metrics = validate(
+            model, objectives, val_loader, device,
+            contrastive_weight=args.contrastive_weight,
+            reconstruction_weight=args.reconstruction_weight,
+            modality_alignment_weight=args.modality_alignment_weight,
+        )
         scheduler.step()
 
-        print(f"Train Loss: {train_metrics['loss']:.4f} | Val Loss: {val_metrics['loss']:.4f}")
+        print(
+            f"Train Loss: {train_metrics['loss']:.4f} "
+            f"(align={train_metrics['align_loss']:.4f}, ctr={train_metrics['contrastive_loss']:.4f}, rec={train_metrics['reconstruction_loss']:.4f}) | "
+            f"Val Loss: {val_metrics['loss']:.4f} "
+            f"(align={val_metrics['align_loss']:.4f}, ctr={val_metrics['contrastive_loss']:.4f}, rec={val_metrics['reconstruction_loss']:.4f})"
+        )
 
         if args.use_wandb:
-            wandb.log({'train_loss': train_metrics['loss'], 'val_loss': val_metrics['loss'], 'epoch': epoch})
+            wandb.log({
+                'train_loss': train_metrics['loss'],
+                'train_align_loss': train_metrics['align_loss'],
+                'train_contrastive_loss': train_metrics['contrastive_loss'],
+                'train_reconstruction_loss': train_metrics['reconstruction_loss'],
+                'val_loss': val_metrics['loss'],
+                'val_align_loss': val_metrics['align_loss'],
+                'val_contrastive_loss': val_metrics['contrastive_loss'],
+                'val_reconstruction_loss': val_metrics['reconstruction_loss'],
+                'epoch': epoch,
+            })
 
         if val_metrics['loss'] < best_val_loss:
             best_val_loss = val_metrics['loss']
@@ -445,6 +520,14 @@ if __name__ == "__main__":
     parser.add_argument('--freeze_backbones', action='store_true')
     parser.add_argument('--image_size', type=int, default=224)
     parser.add_argument('--max_panels', type=int, default=16)
+    parser.add_argument('--max_text_length', type=int, default=256)
+    parser.add_argument('--no_letterbox', action='store_true',
+                        help="Disable aspect-ratio-preserving letterbox padding")
+
+    # Loss weights (default prioritizes symmetric image-text alignment over page-level collapse)
+    parser.add_argument('--modality_alignment_weight', type=float, default=1.0)
+    parser.add_argument('--contrastive_weight', type=float, default=0.1)
+    parser.add_argument('--reconstruction_weight', type=float, default=0.1)
 
     # Training
     parser.add_argument('--batch_size', type=int, default=4)

@@ -27,7 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from stage4_sequence_modeling_framework import Stage4SequenceModel
-from stage4_dataset import Stage4SequenceDataset, collate_stage4
+from stage4_dataset import Stage4SequenceDataset, collate_stage4, split_metadata_by_book
 
 
 # ============================================================================
@@ -99,63 +99,135 @@ def contrastive_panel_loss(panel_embeddings: torch.Tensor,
                            panel_mask: torch.Tensor,
                            temperature: float = 0.07) -> torch.Tensor:
     """
-    NT-Xent contrastive loss for panel embeddings.
+    Adjacent-panel NT-Xent contrastive loss for Stage 4 sequence embeddings.
 
-    For each panel, panels from the SAME page are positives and panels
-    from ALL OTHER pages in the batch are negatives.  This prevents the
-    trivial collapsed solution (all embeddings identical) that the old
-    pull-only formulation produced.
-
-    Args:
-        panel_embeddings: (B, N, D) contextualized panel embeddings
-        panel_mask: (B, N) valid panel indicators (1 = valid)
-        temperature: softmax temperature
-
-    Returns:
-        Scalar NT-Xent loss
+    Unlike the previous all-pairs same-page formulation (which collapsed all panels
+    on a page toward one identical vector), only *consecutive* panels (t, t+1) on the
+    same page are treated as positive narrative transitions while all other panels
+    in the batch serve as negatives.
     """
     B, N, D = panel_embeddings.shape
 
-    # --- 1. Build a flat list of valid panel embeddings + their page index ---
-    embs, page_ids = [], []
+    embs, page_ids, pos_ids = [], [], []
     for b in range(B):
         valid = panel_mask[b].bool()
-        panels = F.normalize(panel_embeddings[b][valid], dim=-1)  # (n_valid, D)
+        panels = F.normalize(panel_embeddings[b][valid], dim=-1)
+        n_v = panels.shape[0]
+        if n_v == 0:
+            continue
         embs.append(panels)
-        page_ids.extend([b] * panels.shape[0])
+        page_ids.extend([b] * n_v)
+        pos_ids.extend(range(n_v))
 
     if len(page_ids) < 2:
         return torch.tensor(0.0, device=panel_embeddings.device)
 
-    all_embs = torch.cat(embs, dim=0)          # (M, D)
-    page_ids = torch.tensor(page_ids, device=panel_embeddings.device)  # (M,)
+    all_embs = torch.cat(embs, dim=0)
+    page_ids_t = torch.tensor(page_ids, device=panel_embeddings.device)
+    pos_ids_t = torch.tensor(pos_ids, device=panel_embeddings.device)
 
-    # --- 2. Full pairwise similarity matrix ---
-    sim = torch.mm(all_embs, all_embs.t()) / temperature  # (M, M)
-
-    # --- 3. Masks ---
+    sim = torch.mm(all_embs, all_embs.t()) / temperature
     M = all_embs.shape[0]
-    same_page = page_ids.unsqueeze(1) == page_ids.unsqueeze(0)  # (M, M) bool
+    same_page = page_ids_t.unsqueeze(1) == page_ids_t.unsqueeze(0)
+    adjacent = (pos_ids_t.unsqueeze(1) - pos_ids_t.unsqueeze(0)).abs() == 1
     eye = torch.eye(M, device=sim.device, dtype=torch.bool)
-    # Positives: same page, not self
-    pos_mask = same_page & ~eye
-    # Self-similarity is excluded from denominator too
-    neg_inf = torch.finfo(sim.dtype).min
+    pos_mask = same_page & adjacent & ~eye
 
-    # --- 4. NT-Xent: for each anchor, log-softmax over all non-self, pick positives ---
-    sim_no_self = sim.masked_fill(eye, neg_inf)          # (M, M)
+    neg_inf = torch.finfo(sim.dtype).min
+    sim_no_self = sim.masked_fill(eye, neg_inf)
     log_probs = sim_no_self - torch.logsumexp(sim_no_self, dim=1, keepdim=True)
 
-    # Average log-prob of all positive pairs per anchor
-    n_pos = pos_mask.sum(dim=1).float().clamp(min=1)
-    loss_per_anchor = -(log_probs * pos_mask).sum(dim=1) / n_pos
-
-    # Only compute loss for anchors that have at least one positive
     has_pos = pos_mask.any(dim=1)
     if not has_pos.any():
         return torch.tensor(0.0, device=panel_embeddings.device)
 
-    return loss_per_anchor[has_pos].mean()
+    n_pos = pos_mask[has_pos].sum(dim=1).float()
+    loss_per_anchor = -(log_probs[has_pos] * pos_mask[has_pos]).sum(dim=1) / n_pos
+    return loss_per_anchor.mean()
+
+
+def _compute_stage4_batch_losses(model, batch, device, args):
+    """
+    Shared train/val step that routes EVERY task through the 6-layer Stage 4
+    sequence transformer (fixing the previous bug where task heads bypassed the
+    transformer and operated directly on raw Stage 3 Zarr embeddings).
+    """
+    panel_embeddings = batch['panel_embeddings'].to(device)
+    panel_mask = batch['panel_mask'].to(device)
+
+    outputs = model(panel_embeddings, panel_mask)
+    contextualized_panels = outputs['contextualized_panels']
+
+    task_loss_sum = torch.tensor(0.0, device=device)
+    n_task_samples = 0
+    step_losses = {}
+    step_counts = {}
+
+    for i, (task_type, task_data) in enumerate(zip(batch['task_types'], batch['task_data'])):
+        n_valid = int(panel_mask[i].sum().item())
+
+        if task_type == 'panel_picking' and 'mask_position' in task_data:
+            mask_pos = int(task_data['mask_position'])
+            candidates = torch.from_numpy(task_data['candidates']).float().to(device)
+            correct_idx = torch.tensor([task_data['correct_idx']], device=device)
+
+            # Replace masked position with learnable [MASK] token and run transformer
+            seq = panel_embeddings[i:i+1, :n_valid, :].clone()
+            seq[:, mask_pos, :] = model.mask_token.squeeze(0).squeeze(0)
+            seq_mask = torch.ones(1, n_valid, device=device)
+            ctx_seq, _ = model.sequence_transformer(seq, seq_mask, use_pos_encoding=True)
+            masked_ctx = ctx_seq[:, mask_pos, :]  # (1, D)
+
+            scores = model.panel_picking_head(masked_ctx, candidates.unsqueeze(0))
+            loss = panel_picking_loss(scores, correct_idx)
+            task_loss_sum = task_loss_sum + loss
+            n_task_samples += 1
+            step_losses['panel_picking'] = step_losses.get('panel_picking', 0.0) + loss.item()
+            step_counts['panel_picking'] = step_counts.get('panel_picking', 0) + 1
+
+        elif task_type in ('visual_closure', 'text_closure') and 'preceding_panels' in task_data:
+            preceding = torch.from_numpy(task_data['preceding_panels']).float().to(device).unsqueeze(0)
+            candidates = torch.from_numpy(task_data['candidates']).float().to(device).unsqueeze(0)
+            correct_idx = torch.tensor([task_data['correct_idx']], device=device)
+
+            prec_mask = torch.ones(1, preceding.shape[1], device=device)
+            ctx_prec, _ = model.sequence_transformer(preceding, prec_mask, use_pos_encoding=True)
+            if task_type == 'visual_closure':
+                scores = model.visual_closure_head(ctx_prec, candidates)
+            else:
+                scores = model.text_closure_head(ctx_prec, candidates)
+            loss = closure_loss(scores, correct_idx)
+            task_loss_sum = task_loss_sum + loss
+            n_task_samples += 1
+            step_losses[task_type] = step_losses.get(task_type, 0.0) + loss.item()
+            step_counts[task_type] = step_counts.get(task_type, 0) + 1
+
+        elif task_type == 'reading_order' and 'shuffled_panels' in task_data:
+            shuffled_panels = torch.from_numpy(task_data['shuffled_panels']).float().to(device).unsqueeze(0)
+            adj_matrix = torch.from_numpy(task_data['adjacency_matrix']).long().to(device)
+            seq_mask = torch.ones(1, shuffled_panels.shape[1], device=device)
+
+            # Contextualize WITHOUT positional encoding so order isn't leaked
+            ctx_shuffled, _ = model.sequence_transformer(
+                shuffled_panels, seq_mask, use_pos_encoding=False
+            )
+            order_matrix = model.reading_order_head(ctx_shuffled)
+            loss = reading_order_loss(order_matrix, adj_matrix.unsqueeze(0), seq_mask)
+            task_loss_sum = task_loss_sum + args.reading_order_weight * loss
+            n_task_samples += 1
+            step_losses['reading_order'] = step_losses.get('reading_order', 0.0) + loss.item()
+            step_counts['reading_order'] = step_counts.get('reading_order', 0) + 1
+
+    mean_task_loss = task_loss_sum / max(n_task_samples, 1)
+    contrastive_loss_val = contrastive_panel_loss(
+        contextualized_panels,
+        panel_mask,
+        temperature=args.temperature
+    )
+    batch_loss = mean_task_loss + args.contrastive_weight * contrastive_loss_val
+    step_losses['contrastive'] = contrastive_loss_val.item()
+    step_counts['contrastive'] = 1
+    return batch_loss, step_losses, step_counts
 
 
 # ============================================================================
@@ -208,87 +280,12 @@ def train_epoch(model, dataloader, optimizer, device, epoch, args, start_batch=0
     for batch_idx, batch in enumerate(pbar):
         if batch_idx < start_batch:
             continue
-        # Move to device
-        panel_embeddings = batch['panel_embeddings'].to(device)
-        panel_mask = batch['panel_mask'].to(device)
-        
-        # Forward pass
-        outputs = model(panel_embeddings, panel_mask)
-        contextualized_panels = outputs['contextualized_panels']
-        
-        # Compute task-specific losses
-        batch_loss = torch.tensor(0.0, device=device)
-        
-        # Process each sample's task
-        for i, (task_type, task_data) in enumerate(zip(batch['task_types'], batch['task_data'])):
-            
-            if task_type == 'panel_picking':
-                # Extract task data
-                context_emb = torch.from_numpy(task_data['context_embedding']).float().to(device)
-                candidates = torch.from_numpy(task_data['candidates']).float().to(device)
-                correct_idx = torch.tensor([task_data['correct_idx']], device=device)
-                
-                # Predict
-                scores = model.panel_picking_head(context_emb.unsqueeze(0), candidates.unsqueeze(0))
-                loss = panel_picking_loss(scores, correct_idx)
-                
-                batch_loss = batch_loss + loss
-                task_losses['panel_picking'] += loss.item()
-                task_counts['panel_picking'] += 1
-            
-            elif task_type in ['visual_closure', 'text_closure']:
-                # Extract task data
-                preceding = torch.from_numpy(task_data['preceding_panels']).float().to(device)
-                candidates = torch.from_numpy(task_data['candidates']).float().to(device)
-                correct_idx = torch.tensor([task_data['correct_idx']], device=device)
-                
-                # Predict
-                if task_type == 'visual_closure':
-                    scores = model.visual_closure_head(preceding.unsqueeze(0), candidates.unsqueeze(0))  # (1, K)
-                    loss = closure_loss(scores, correct_idx)
-                    task_losses['visual_closure'] += loss.item()
-                    task_counts['visual_closure'] += 1
-                else:
-                    scores = model.text_closure_head(preceding.unsqueeze(0), candidates.unsqueeze(0))  # (1, K)
-                    loss = closure_loss(scores, correct_idx)
-                    task_losses['text_closure'] += loss.item()
-                    task_counts['text_closure'] += 1
-                
-                batch_loss = batch_loss + loss
-            
-            elif task_type == 'reading_order':
-                # Extract task data
-                shuffled_panels = torch.from_numpy(task_data['shuffled_panels']).float().to(device)
-                adj_matrix = torch.from_numpy(task_data['adjacency_matrix']).long().to(device)
-                
-                # Predict
-                order_matrix = model.reading_order_head(shuffled_panels.unsqueeze(0))
-                
-                # Create mask for this sequence
-                seq_mask = torch.ones(shuffled_panels.shape[0], device=device)
-                
-                loss = reading_order_loss(
-                    order_matrix,
-                    adj_matrix.unsqueeze(0),
-                    seq_mask.unsqueeze(0)
-                )
-                
-                batch_loss = batch_loss + args.reading_order_weight * loss
-                task_losses['reading_order'] += loss.item()
-                task_counts['reading_order'] += 1
-        
-        # Add contrastive loss for all samples
-        contrastive_loss_val = contrastive_panel_loss(
-            contextualized_panels,
-            panel_mask,
-            temperature=args.temperature
+        batch_loss, step_losses, step_counts = _compute_stage4_batch_losses(
+            model, batch, device, args
         )
-        batch_loss = batch_loss + args.contrastive_weight * contrastive_loss_val
-        task_losses['contrastive'] += contrastive_loss_val.item()
-        task_counts['contrastive'] += 1
-        
-        # Normalize by batch size
-        batch_loss = batch_loss / len(batch['task_types'])
+        for k, v in step_losses.items():
+            task_losses[k] += v
+            task_counts[k] += step_counts[k]
         
         # Backward pass
         optimizer.zero_grad()
@@ -346,74 +343,12 @@ def validate(model, dataloader, device, args):
     task_counts = {k: 0 for k in task_losses.keys()}
     
     for batch in tqdm(dataloader, desc="Validation"):
-        panel_embeddings = batch['panel_embeddings'].to(device)
-        panel_mask = batch['panel_mask'].to(device)
-        
-        outputs = model(panel_embeddings, panel_mask)
-        contextualized_panels = outputs['contextualized_panels']
-        
-        batch_loss = torch.tensor(0.0, device=device)
-        
-        # Similar to training, compute losses for each task
-        for i, (task_type, task_data) in enumerate(zip(batch['task_types'], batch['task_data'])):
-            
-            if task_type == 'panel_picking':
-                context_emb = torch.from_numpy(task_data['context_embedding']).float().to(device)
-                candidates = torch.from_numpy(task_data['candidates']).float().to(device)
-                correct_idx = torch.tensor([task_data['correct_idx']], device=device)
-                
-                scores = model.panel_picking_head(context_emb.unsqueeze(0), candidates.unsqueeze(0))
-                loss = panel_picking_loss(scores, correct_idx)
-                
-                batch_loss = batch_loss + loss
-                task_losses['panel_picking'] += loss.item()
-                task_counts['panel_picking'] += 1
-            
-            elif task_type in ['visual_closure', 'text_closure']:
-                preceding = torch.from_numpy(task_data['preceding_panels']).float().to(device)
-                candidates = torch.from_numpy(task_data['candidates']).float().to(device)
-                correct_idx = torch.tensor([task_data['correct_idx']], device=device)
-                
-                if task_type == 'visual_closure':
-                    scores = model.visual_closure_head(preceding.unsqueeze(0), candidates.unsqueeze(0))  # (1, K)
-                    loss = closure_loss(scores, correct_idx)
-                    task_losses['visual_closure'] += loss.item()
-                    task_counts['visual_closure'] += 1
-                else:
-                    scores = model.text_closure_head(preceding.unsqueeze(0), candidates.unsqueeze(0))  # (1, K)
-                    loss = closure_loss(scores, correct_idx)
-                    task_losses['text_closure'] += loss.item()
-                    task_counts['text_closure'] += 1
-                
-                batch_loss = batch_loss + loss
-            
-            elif task_type == 'reading_order':
-                shuffled_panels = torch.from_numpy(task_data['shuffled_panels']).float().to(device)
-                adj_matrix = torch.from_numpy(task_data['adjacency_matrix']).long().to(device)
-                
-                order_matrix = model.reading_order_head(shuffled_panels.unsqueeze(0))
-                seq_mask = torch.ones(shuffled_panels.shape[0], device=device)
-                
-                loss = reading_order_loss(
-                    order_matrix,
-                    adj_matrix.unsqueeze(0),
-                    seq_mask.unsqueeze(0)
-                )
-                
-                batch_loss = batch_loss + args.reading_order_weight * loss
-                task_losses['reading_order'] += loss.item()
-                task_counts['reading_order'] += 1
-        
-        contrastive_loss_val = contrastive_panel_loss(
-            contextualized_panels,
-            panel_mask,
-            temperature=args.temperature
+        batch_loss, step_losses, step_counts = _compute_stage4_batch_losses(
+            model, batch, device, args
         )
-        batch_loss = batch_loss + args.contrastive_weight * contrastive_loss_val
-        task_losses['contrastive'] += contrastive_loss_val.item()
-        task_counts['contrastive'] += 1
-        
-        batch_loss = batch_loss / len(batch['task_types'])
+        for k, v in step_losses.items():
+            task_losses[k] += v
+            task_counts[k] += step_counts[k]
         total_loss += batch_loss.item()
     
     n_batches = len(dataloader)
@@ -444,22 +379,48 @@ def main(args):
             config=vars(args)
         )
     
-    # Create datasets
-    train_dataset = Stage4SequenceDataset(
-        embeddings_path=args.train_embeddings,
-        metadata_path=args.train_metadata,
-        min_panels=args.min_panels,
-        max_panels=args.max_panels,
-        num_candidates=args.num_candidates
+    # Create datasets — guard against train == val leakage via automatic book-level split
+    same_meta = (
+        Path(args.train_metadata).resolve() == Path(args.val_metadata).resolve()
+        and Path(args.train_embeddings).resolve() == Path(args.val_embeddings).resolve()
     )
-    
-    val_dataset = Stage4SequenceDataset(
-        embeddings_path=args.val_embeddings,
-        metadata_path=args.val_metadata,
-        min_panels=args.min_panels,
-        max_panels=args.max_panels,
-        num_candidates=args.num_candidates
-    )
+    if same_meta:
+        print(
+            f"[INFO] --train_metadata and --val_metadata point to the same file; "
+            f"applying deterministic book-level split (val_ratio={args.val_ratio})."
+        )
+        with open(args.train_metadata, 'r', encoding='utf-8') as f:
+            full_meta = json.load(f)
+        train_meta, val_meta = split_metadata_by_book(full_meta, val_ratio=args.val_ratio, seed=args.split_seed)
+        train_dataset = Stage4SequenceDataset(
+            embeddings_path=args.train_embeddings,
+            metadata_list=train_meta,
+            min_panels=args.min_panels,
+            max_panels=args.max_panels,
+            num_candidates=args.num_candidates
+        )
+        val_dataset = Stage4SequenceDataset(
+            embeddings_path=args.val_embeddings,
+            metadata_list=val_meta,
+            min_panels=args.min_panels,
+            max_panels=args.max_panels,
+            num_candidates=args.num_candidates
+        )
+    else:
+        train_dataset = Stage4SequenceDataset(
+            embeddings_path=args.train_embeddings,
+            metadata_path=args.train_metadata,
+            min_panels=args.min_panels,
+            max_panels=args.max_panels,
+            num_candidates=args.num_candidates
+        )
+        val_dataset = Stage4SequenceDataset(
+            embeddings_path=args.val_embeddings,
+            metadata_path=args.val_metadata,
+            min_panels=args.min_panels,
+            max_panels=args.max_panels,
+            num_candidates=args.num_candidates
+        )
     
     # Create dataloaders
     train_loader = DataLoader(
@@ -663,10 +624,14 @@ if __name__ == "__main__":
                        help='Temperature for contrastive loss')
     
     # Task weights
-    parser.add_argument('--contrastive_weight', type=float, default=0.5,
-                       help='Weight for contrastive loss')
-    parser.add_argument('--reading_order_weight', type=float, default=0.3,
+    parser.add_argument('--contrastive_weight', type=float, default=0.2,
+                       help='Weight for adjacent-panel contrastive loss')
+    parser.add_argument('--reading_order_weight', type=float, default=0.5,
                        help='Weight for reading order loss')
+    parser.add_argument('--val_ratio', type=float, default=0.05,
+                       help='Book-level validation ratio used when train_metadata == val_metadata')
+    parser.add_argument('--split_seed', type=int, default=42,
+                       help='Random seed for automatic book-level train/val split')
     
     # Data processing arguments
     parser.add_argument('--min_panels', type=int, default=3,

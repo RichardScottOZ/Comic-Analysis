@@ -12,7 +12,9 @@ import os
 import sys
 import json
 import argparse
+import numpy as np
 import pandas as pd
+from scipy.optimize import linear_sum_assignment
 from tqdm import tqdm
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -44,7 +46,32 @@ def box_iou(box1, box2):
     return inter / union if union > 0 else 0.0
 
 
-def align_panels_for_page(row_dict):
+def extract_panel_text(panel):
+    """Schema-agnostic panel text extractor (supports both legacy text_content and integrated speakers)."""
+    text_parts = []
+    caption = str(panel.get('caption') or '').strip()
+    if caption:
+        text_parts.append(caption)
+    desc = str(panel.get('description') or '').strip()
+    if desc and desc != caption:
+        text_parts.append(desc)
+    for tc in (panel.get('text_content') or []):
+        if isinstance(tc, dict) and tc.get('text'):
+            t = str(tc['text']).strip()
+            if t:
+                text_parts.append(t)
+        elif isinstance(tc, str) and tc.strip():
+            text_parts.append(tc.strip())
+    for sp in (panel.get('speakers') or []):
+        if isinstance(sp, dict):
+            dlg = str(sp.get('dialogue') or sp.get('text') or '').strip()
+            char = str(sp.get('character') or '').strip()
+            if dlg:
+                text_parts.append(f"{char}: {dlg}" if char else dlg)
+    return " ".join(text_parts)
+
+
+def align_panels_for_page(row_dict, min_iou=0.5, drop_unmatched=False):
     vlm_cid = row_dict['vlm_canonical_id']
     rcnn_cid = row_dict['rcnn_canonical_id']
     cluster_id = int(row_dict['cluster_id'])
@@ -99,16 +126,7 @@ def align_panels_for_page(row_dict):
             except (ValueError, TypeError):
                 bbox_px = None
             
-        text_parts = []
-        desc = p.get('description', '').strip()
-        if desc:
-            text_parts.append(desc)
-        for tc in (p.get('text_content') or []):
-            if isinstance(tc, dict) and tc.get('text'):
-                t = str(tc['text']).strip()
-                if t:
-                    text_parts.append(t)
-        text = " ".join(text_parts)
+        text = extract_panel_text(p)
         
         vlm_panels.append({
             'index': idx,
@@ -129,68 +147,65 @@ def align_panels_for_page(row_dict):
                 'bbox': [float(v) for v in bbox]
             })
             
-    # 5. Spatial alignment (greedy matching)
+    # 5. Spatial alignment (optimal 1-to-1 Hungarian matching)
     aligned_panels = []
     matched_rcnn_indices = set()
     matched_vlm_indices = set()
-    
-    matches = []
-    for v_p in vlm_panels:
-        if v_p['vlm_box_px'] is None:
-            continue
+
+    valid_vlm = [v_p for v_p in vlm_panels if v_p['vlm_box_px'] is not None]
+    if valid_vlm and rcnn_panels:
+        iou_mat = np.zeros((len(valid_vlm), len(rcnn_panels)), dtype=np.float64)
+        for vi, v_p in enumerate(valid_vlm):
+            for ri, r_p in enumerate(rcnn_panels):
+                iou_mat[vi, ri] = box_iou(v_p['vlm_box_px'], r_p['bbox'])
+        row_ind, col_ind = linear_sum_assignment(-iou_mat)
+        for vi, ri in zip(row_ind, col_ind):
+            iou = float(iou_mat[vi, ri])
+            if iou >= min_iou:
+                v_p = valid_vlm[vi]
+                r_p = rcnn_panels[ri]
+                aligned_panels.append({
+                    'rcnn_bbox': r_p['bbox'],
+                    'vlm_box_2d': v_p['vlm_box_2d'],
+                    'vlm_box_px': v_p['vlm_box_px'],
+                    'text': v_p['text'],
+                    'modality_mask': [1.0, 1.0 if v_p['text'] else 0.0, 1.0],
+                    'match_iou': iou
+                })
+                matched_vlm_indices.add(v_p['index'])
+                matched_rcnn_indices.add(r_p['index'])
+
+    if not drop_unmatched:
         for r_p in rcnn_panels:
-            iou = box_iou(v_p['vlm_box_px'], r_p['bbox'])
-            if iou > 0.1:
-                matches.append((iou, v_p['index'], r_p['index']))
-                
-    matches.sort(key=lambda x: -x[0])
-    
-    for iou, v_idx, r_idx in matches:
-        if v_idx not in matched_vlm_indices and r_idx not in matched_rcnn_indices:
-            v_p = next(x for x in vlm_panels if x['index'] == v_idx)
-            r_p = next(x for x in rcnn_panels if x['index'] == r_idx)
-            
-            aligned_panels.append({
-                'rcnn_bbox': r_p['bbox'],
-                'vlm_box_2d': v_p['vlm_box_2d'],
-                'vlm_box_px': v_p['vlm_box_px'],
-                'text': v_p['text'],
-                'modality_mask': [1.0, 1.0, 1.0],
-                'match_iou': iou
-            })
-            matched_vlm_indices.add(v_idx)
-            matched_rcnn_indices.add(r_idx)
-            
-    for r_p in rcnn_panels:
-        if r_p['index'] not in matched_rcnn_indices:
-            aligned_panels.append({
-                'rcnn_bbox': r_p['bbox'],
-                'vlm_box_2d': None,
-                'vlm_box_px': None,
-                'text': "",
-                'modality_mask': [1.0, 0.0, 1.0],
-                'match_iou': 0.0
-            })
-            
-    for v_p in vlm_panels:
-        if v_p['index'] not in matched_vlm_indices:
-            aligned_panels.append({
-                'rcnn_bbox': None,
-                'vlm_box_2d': v_p['vlm_box_2d'],
-                'vlm_box_px': v_p['vlm_box_px'],
-                'text': v_p['text'],
-                'modality_mask': [0.0, 1.0, 0.0],
-                'match_iou': 0.0
-            })
-            
-    if not aligned_panels:
+            if r_p['index'] not in matched_rcnn_indices:
+                aligned_panels.append({
+                    'rcnn_bbox': r_p['bbox'],
+                    'vlm_box_2d': None,
+                    'vlm_box_px': None,
+                    'text': "",
+                    'modality_mask': [1.0, 0.0, 1.0],
+                    'match_iou': 0.0
+                })
+
+        for v_p in vlm_panels:
+            if v_p['index'] not in matched_vlm_indices:
+                aligned_panels.append({
+                    'rcnn_bbox': None,
+                    'vlm_box_2d': v_p['vlm_box_2d'],
+                    'vlm_box_px': v_p['vlm_box_px'],
+                    'text': v_p['text'],
+                    'modality_mask': [0.0, 1.0, 0.0],
+                    'match_iou': 0.0
+                })
+
+    if not aligned_panels and not drop_unmatched:
         aligned_panels.append({
             'rcnn_bbox': [0.0, 0.0, float(width), float(height)],
             'vlm_box_2d': [0.0, 0.0, 1000.0, 1000.0],
             'vlm_box_px': [0.0, 0.0, float(width), float(height)],
             'text': overall_summary or "",
             'modality_mask': [1.0, 1.0, 1.0] if overall_summary else [1.0, 0.0, 1.0],
-            'match_iou': 1.0
+            'match_iou': 0.0
         })
         
     return {
@@ -214,6 +229,8 @@ def main():
     parser.add_argument('--workers', type=int, default=4, help="Number of thread pool workers")
     parser.add_argument('--output', type=str, default=DEFAULT_OUT, help="Path to save aligned JSON metadata")
     parser.add_argument('--save_every', type=int, default=5000, help="Save progress incrementally every N pages")
+    parser.add_argument('--min_iou', type=float, default=0.5, help="Minimum Hungarian match IoU threshold (default: 0.5)")
+    parser.add_argument('--drop_unmatched', action='store_true', help="Drop unmatched boxes instead of emitting partial panels")
     args = parser.parse_args()
     
     # 1. Load existing file for Resuming
@@ -257,8 +274,11 @@ def main():
     print(f"\nStarting ThreadPool alignment using {args.workers} workers...")
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
         # Stream tasks lazily to avoid memory leaks/bloat
+        def _align(rec):
+            return align_panels_for_page(rec, min_iou=args.min_iou, drop_unmatched=args.drop_unmatched)
+
         results = tqdm(
-            executor.map(align_panels_for_page, records),
+            executor.map(_align, records),
             total=total,
             desc="Aligning panels"
         )

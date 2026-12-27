@@ -16,17 +16,19 @@ and generate_stage3_embeddings.py need only import swaps.
 """
 
 import os
+import re
 import json
+import math
 import logging
 import pickle
 import torch
 import csv
 from tqdm import tqdm
 from torch.utils.data import Dataset
-from PIL import Image, ImageFile
+from PIL import Image, ImageFile, ImageOps
 import numpy as np
 from transformers import AutoTokenizer
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 import torchvision.transforms as T
 from pathlib import Path
 
@@ -35,6 +37,24 @@ ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 NARRATIVE_TYPES = {'narrative', 'story'}
 logger = logging.getLogger(__name__)
+
+
+class LetterboxSquare:
+    """Pad a PIL image to a square while preserving aspect ratio (no squashing)."""
+
+    def __init__(self, fill: Tuple[int, int, int] = (0, 0, 0)):
+        self.fill = fill
+
+    def __call__(self, img: Image.Image) -> Image.Image:
+        w, h = img.size
+        if w == h:
+            return img
+        side = max(w, h)
+        pad_left = (side - w) // 2
+        pad_top = (side - h) // 2
+        pad_right = side - w - pad_left
+        pad_bottom = side - h - pad_top
+        return ImageOps.expand(img, border=(pad_left, pad_top, pad_right, pad_bottom), fill=self.fill)
 
 
 class Stage3PanelDatasetVLM(Dataset):
@@ -60,12 +80,14 @@ class Stage3PanelDatasetVLM(Dataset):
                  vlm_cache_dir: str,
                  pss_labels_path: str,
                  text_model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
-                 max_text_length: int = 128,
+                 max_text_length: int = 256,
                  image_size: int = 224,
                  only_narrative: bool = True,
                  max_panels_per_page: int = 16,
                  limit: Optional[int] = None,
-                 shuffle_seed: Optional[int] = 42):
+                 shuffle_seed: Optional[int] = 42,
+                 preserve_aspect_ratio: bool = True,
+                 exclude_canonical_ids: Optional[Set[str]] = None):
 
         self.image_map = image_map
         self.vlm_cache_dir = Path(vlm_cache_dir)
@@ -74,13 +96,19 @@ class Stage3PanelDatasetVLM(Dataset):
         self.image_size = image_size
         self.only_narrative = only_narrative
         self.max_panels_per_page = max_panels_per_page
+        self.preserve_aspect_ratio = preserve_aspect_ratio
+        self.exclude_canonical_ids = set(exclude_canonical_ids) if exclude_canonical_ids else set()
 
         self.tokenizer = AutoTokenizer.from_pretrained(text_model_name)
-        self.transform = T.Compose([
+        transform_steps = []
+        if preserve_aspect_ratio:
+            transform_steps.append(LetterboxSquare(fill=(0, 0, 0)))
+        transform_steps.extend([
             T.Resize((image_size, image_size)),
             T.ToTensor(),
             T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
         ])
+        self.transform = T.Compose(transform_steps)
 
         # Build normalized reverse lookup: normalized_key → (canonical_id, image_path)
         # Used as fallback when PSS label keys differ from manifest canonical_ids
@@ -175,6 +203,10 @@ class Stage3PanelDatasetVLM(Dataset):
                 skipped_img += 1
                 continue
 
+            if self.exclude_canonical_ids and (canonical_id in self.exclude_canonical_ids or cid in self.exclude_canonical_ids):
+                skipped_json += 1
+                continue
+
             # VLM JSON check against pre-scanned set (no per-file disk I/O)
             if canonical_id not in cached:
                 skipped_json += 1
@@ -212,47 +244,92 @@ class Stage3PanelDatasetVLM(Dataset):
 
     @staticmethod
     def _panel_text(panel: Dict) -> str:
-        """Combine VLM description + all dialogue/caption texts into one string."""
-        if not panel:
+        """
+        Schema-agnostic panel text extractor supporting BOTH:
+        - Legacy VLM cache schema: description, text_content[{text}], characters
+        - Integrated VLM prompt schema: caption, description, speakers[{character, dialogue, speech_type}], actions, key_elements
+        """
+        if not panel or not isinstance(panel, dict):
             return ''
 
         def to_str(v) -> str:
             if v is None:
                 return ''
             if isinstance(v, list):
-                return ' '.join(str(x) for x in v if x)
-            return str(v)
+                return ' '.join(str(x).strip() for x in v if x)
+            return str(v).strip()
 
-        parts = []
-        desc = to_str(panel.get('description')).strip()
-        if desc:
+        parts: List[str] = []
+
+        caption = to_str(panel.get('caption'))
+        if caption:
+            parts.append(caption)
+
+        desc = to_str(panel.get('description'))
+        if desc and desc != caption:
             parts.append(desc)
+
+        # Legacy schema: text_content = [{"text": ..., "type": ...}, ...]
         for tc in (panel.get('text_content') or []):
-            if not tc or not isinstance(tc, dict):
-                continue
-            t = to_str(tc.get('text')).strip()
-            if t:
-                parts.append(t)
+            if isinstance(tc, dict):
+                t = to_str(tc.get('text'))
+                if t:
+                    parts.append(t)
+            elif isinstance(tc, str) and tc.strip():
+                parts.append(tc.strip())
+
+        # Integrated schema: speakers = [{"character": ..., "dialogue": ..., "speech_type": ...}, ...]
+        for sp in (panel.get('speakers') or []):
+            if isinstance(sp, dict):
+                dlg = to_str(sp.get('dialogue') or sp.get('text'))
+                char = to_str(sp.get('character'))
+                if dlg:
+                    parts.append(f"{char}: {dlg}" if char else dlg)
+            elif isinstance(sp, str) and sp.strip():
+                parts.append(sp.strip())
+
+        # Optional structured metadata (actions / characters) when present
+        actions = to_str(panel.get('actions'))
+        if actions:
+            parts.append(f"Actions: {actions}")
+
+        chars = to_str(panel.get('characters'))
+        if chars:
+            parts.append(f"Characters: {chars}")
+
         return ' '.join(parts)
 
     @staticmethod
-    def _compute_comp_features(box_2d: List[int], panel_number: int,
+    def _parse_panel_number(val, fallback: int) -> int:
+        """Safely parse panel_number even if VLM emitted a string like '1' or '1a'."""
+        if isinstance(val, (int, float)) and math.isfinite(val):
+            return max(1, int(val))
+        if isinstance(val, str):
+            m = re.search(r'\d+', val)
+            if m:
+                return max(1, int(m.group(0)))
+        return max(1, int(fallback))
+
+    @staticmethod
+    def _compute_comp_features(box_2d: List[float], panel_number: int,
                                 max_panels: int) -> np.ndarray:
         """
         7-dim compositional feature vector (same shape as Stage3PanelDataset).
 
         box_2d: [y1, x1, y2, x2] in 0-1000 normalised space.
+        Features: [aspect_ratio, rel_area, panel_num_norm, w_norm, h_norm, center_x, center_y]
         """
-        y1, x1, y2, x2 = box_2d
-        w_norm = (x2 - x1) / 1000.0
-        h_norm = (y2 - y1) / 1000.0
-        aspect_ratio = w_norm / h_norm if h_norm > 0 else 1.0
+        y1, x1, y2, x2 = [float(v) for v in box_2d]
+        w_norm = max(0.0, (x2 - x1) / 1000.0)
+        h_norm = max(0.0, (y2 - y1) / 1000.0)
+        aspect_ratio = min(w_norm / h_norm, 20.0) if h_norm > 1e-6 else 1.0
         rel_area = w_norm * h_norm
         center_x = (x1 + x2) / 2000.0
         center_y = (y1 + y2) / 2000.0
-        panel_num_norm = (panel_number - 1) / max(max_panels - 1, 1)
+        pnum = Stage3PanelDatasetVLM._parse_panel_number(panel_number, 1)
+        panel_num_norm = min(max((pnum - 1) / max(max_panels - 1, 1), 0.0), 1.0)
         return np.array(
-            [aspect_ratio, rel_area, panel_num_norm, 0.0, 0.0, center_x, center_y],
+            [aspect_ratio, rel_area, panel_num_norm, w_norm, h_norm, center_x, center_y],
             dtype=np.float32
         )
 
@@ -290,20 +367,28 @@ class Stage3PanelDatasetVLM(Dataset):
                 box_2d = p.get('box_2d')
                 if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
                     continue
-                y1, x1, y2, x2 = [float(v) if v is not None else 0.0 for v in box_2d]
+                if any(v is None for v in box_2d):
+                    continue
+                y1, x1, y2, x2 = [float(v) for v in box_2d]
+                if not all(math.isfinite(v) for v in (y1, x1, y2, x2)):
+                    continue
+                # Clamp to valid [0, 1000] normalized space
+                y1, y2 = max(0.0, min(1000.0, y1)), max(0.0, min(1000.0, y2))
+                x1, x2 = max(0.0, min(1000.0, x1)), max(0.0, min(1000.0, x2))
                 px1 = max(0, int(x1 / 1000.0 * pw))
                 py1 = max(0, int(y1 / 1000.0 * ph))
                 px2 = min(pw, int(x2 / 1000.0 * pw))
                 py2 = min(ph, int(y2 / 1000.0 * ph))
                 if px2 <= px1 or py2 <= py1:
                     continue
-                panel_num = p.get('panel_number', len(panel_data) + 1)
+                box_clean = [y1, x1, y2, x2]
+                panel_num = self._parse_panel_number(p.get('panel_number'), len(panel_data) + 1)
                 panel_data.append({
                     'image': page_image.crop((px1, py1, px2, py2)),
                     'text': self._panel_text(p),
-                    'box_2d': [y1, x1, y2, x2],  # store converted floats, not raw strings
+                    'box_2d': box_clean,
                     'comp_feats': self._compute_comp_features(
-                        box_2d, panel_num, self.max_panels_per_page
+                        box_clean, panel_num, self.max_panels_per_page
                     ),
                 })
             except Exception as e:
@@ -321,22 +406,31 @@ class Stage3PanelDatasetVLM(Dataset):
         page_data = self._load_page_data(sample['json_path'], sample['image_path'])
         panels = page_data['panels']
 
-        images, texts, comp_feats, modality_masks = [], [], [], []
-
         if not panels:
-            images.append(torch.zeros(3, self.image_size, self.image_size))
-            texts.append("")
-            comp_feats.append(torch.zeros(7))
-            modality_masks.append([0.0, 0.0, 0.0])
-            num_panels = 1
-        else:
-            for p in panels:
-                images.append(self.transform(p['image']))
-                texts.append(p['text'])
-                comp_feats.append(torch.from_numpy(p['comp_feats']))
-                has_text = 1.0 if p['text'].strip() else 0.0
-                modality_masks.append([1.0, has_text, 1.0])
-            num_panels = len(panels)
+            # Never fabricate a fake valid panel (panel_mask=True) on failed pages;
+            # leave all slots masked False so training & Zarr pooling ignore them.
+            return {
+                'images': torch.zeros(self.max_panels_per_page, 3, self.image_size, self.image_size),
+                'input_ids': torch.zeros(self.max_panels_per_page, self.max_text_length, dtype=torch.long),
+                'attention_mask': torch.zeros(self.max_panels_per_page, self.max_text_length, dtype=torch.long),
+                'comp_feats': torch.zeros(self.max_panels_per_page, 7),
+                'panel_mask': torch.zeros(self.max_panels_per_page, dtype=torch.bool),
+                'modality_mask': torch.zeros(self.max_panels_per_page, 3),
+                'metadata': {
+                    'canonical_id': sample['canonical_id'],
+                    'num_panels': 0,
+                    'overall_summary': page_data['overall_summary'],
+                },
+            }
+
+        images, texts, comp_feats, modality_masks = [], [], [], []
+        for p in panels:
+            images.append(self.transform(p['image']))
+            texts.append(p['text'])
+            comp_feats.append(torch.from_numpy(p['comp_feats']))
+            has_text = 1.0 if p['text'].strip() else 0.0
+            modality_masks.append([1.0, has_text, 1.0])
+        num_panels = len(panels)
 
         text_enc = self.tokenizer(
             texts, padding='max_length', truncation=True,
