@@ -267,7 +267,9 @@ def main():
     already_spent = sum(float(r.get("cost_usd", 0.0)) for r in completed.values())
     print(f"Resuming: {len(completed):,} pages already in {jsonl_path} (${already_spent:.4f} spent so far)")
 
+    print(f"Loading manifest lookup: {args.manifest} ...")
     exact_map, norm_map = load_manifest_lookup(args.manifest)
+    print(f"  Loaded {len(exact_map):,} manifest entries. Resolving queue...")
     qdf = pd.read_csv(args.queue_csv)
     cid_col = "vlm_canonical_id" if "vlm_canonical_id" in qdf.columns else "canonical_id"
     rcnn_col = "rcnn_canonical_id" if "rcnn_canonical_id" in qdf.columns else cid_col
@@ -279,8 +281,10 @@ def main():
         if cid in completed:
             continue
         rcid = str(getattr(row, rcnn_col, ""))
+        # Pure in-memory lookup (no slow per-file os.path.isfile() on USB HDD);
+        # _process_one handles any genuinely missing file lazily.
         img_path = resolve_image_path(cid, rcid, exact_map, norm_map)
-        if not img_path or not os.path.isfile(img_path):
+        if not img_path:
             missing_paths += 1
             continue
         series_id = str(getattr(row, "series_id", "")) or extract_series_id(cid)
@@ -288,7 +292,7 @@ def main():
         if args.limit and len(pending) >= args.limit:
             break
 
-    print(f"Pending pages: {len(pending):,} (skipped {missing_paths:,} missing image paths)")
+    print(f"Pending pages: {len(pending):,} (skipped {missing_paths:,} unresolved manifest paths)")
     if not pending:
         stats = export_teacher_records(jsonl_path, out_dir, args.merge_silver_parquet)
         print(f"Nothing pending. Exported: {stats}")
