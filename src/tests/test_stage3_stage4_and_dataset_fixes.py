@@ -40,6 +40,7 @@ from batch_qwen_boxes_teacher import (
     resolve_image_path,
     _normalize_key,
 )
+from merge_two_teachers_consensus import merge_two_teachers
 
 
 # ---------------------------------------------------------------------------
@@ -332,3 +333,39 @@ def test_batch_qwen_teacher_parse_export_and_silver_merge(tmp_path):
     assert stats["kept"] == 1 and stats["rejected"] == 1 and stats["merged_train_rows"] == 2
     assert (tmp_path / "teacher_boxes_coco.json").is_file()
     assert (tmp_path / "combined_train.parquet").is_file()
+
+
+def test_merge_two_teachers_consensus_filters_disagreements_and_merges_silver(tmp_path):
+    # Page 1: Inkling & Qwen4 agree closely (IoU > 0.90) -> KEEP
+    # Page 2: Count mismatch (2 vs 3) -> REJECT to teacher_disagreements.csv
+    # Page 3: Both output 0 panels (interview page) -> SKIP cleanly
+    ja = tmp_path / "a.jsonl"
+    jb = tmp_path / "b.jsonl"
+    rec_a = [
+        {"canonical_id": "S1/p001", "series_id": "s1", "image_path": "E:/S1/p001.jpg", "width": 1000, "height": 1500, "status": "success", "num_panels": 2, "boxes_xywh": [[50, 50, 400, 500], [500, 50, 400, 500]]},
+        {"canonical_id": "S1/p002", "series_id": "s1", "image_path": "E:/S1/p002.jpg", "width": 1000, "height": 1500, "status": "success", "num_panels": 2, "boxes_xywh": [[50, 50, 400, 500], [500, 50, 400, 500]]},
+        {"canonical_id": "S1/p024", "series_id": "s1", "image_path": "E:/S1/p024.jpg", "width": 1000, "height": 1500, "status": "success", "num_panels": 0, "boxes_xywh": []},
+    ]
+    rec_b = [
+        {"canonical_id": "S1/p001", "series_id": "s1", "image_path": "E:/S1/p001.jpg", "width": 1000, "height": 1500, "status": "success", "num_panels": 2, "boxes_xywh": [[55, 52, 395, 496], [498, 52, 402, 496]]},
+        {"canonical_id": "S1/p002", "series_id": "s1", "image_path": "E:/S1/p002.jpg", "width": 1000, "height": 1500, "status": "success", "num_panels": 3, "boxes_xywh": [[50, 50, 300, 500], [360, 50, 300, 500], [670, 50, 280, 500]]},
+        {"canonical_id": "S1/p024", "series_id": "s1", "image_path": "E:/S1/p024.jpg", "width": 1000, "height": 1500, "status": "success", "num_panels": 0, "boxes_xywh": []},
+    ]
+    ja.write_text("\n".join(json.dumps(r) for r in rec_a) + "\n", encoding="utf-8")
+    jb.write_text("\n".join(json.dumps(r) for r in rec_b) + "\n", encoding="utf-8")
+
+    silver_pq = tmp_path / "silver.parquet"
+    pd.DataFrame([{
+        "canonical_id": "S2/p001", "series_id": "s2", "image_path": "E:/S2/p001.jpg",
+        "width": 1000, "height": 1500, "num_panels": 1, "min_iou": 0.9, "mean_iou": 0.9,
+        "yolo_labels": "0 0.5 0.5 0.8 0.8",
+    }]).to_parquet(silver_pq, index=False)
+
+    out_dir = tmp_path / "out"
+    stats = merge_two_teachers(ja, jb, out_dir, silver_parquet=silver_pq, min_iou=0.85, prefer="a")
+    assert stats["agreed_kept"] == 1
+    assert stats["disagreed_or_rejected"] == 1
+    assert stats["combined_train_rows"] == 2
+    assert (out_dir / "combined_train.parquet").is_file()
+    assert (out_dir / "combined_train_coco.json").is_file()
+    assert (out_dir / "teacher_disagreements.csv").is_file()
