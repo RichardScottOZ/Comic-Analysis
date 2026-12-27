@@ -13,6 +13,24 @@
 | **Gold Verifier** | `meta/muse-glimmer-1.5` *(Open 30B Dense)* | `$0.000580/p` (`$0.46 / 800`) | 0 reasoning loops; ideal 2nd/3rd opinion on 800-page Gold Eval |
 | **Set-of-Marks Text** | `qwen/qwen4-35b-a3b` *(budget)* / `bytedance-seed/seed-2.0-mini` *(max visual detail)* | `$0.000182/p` (`$36 / 200K`) / `$0.000501/p` (`$100 / 200K`) | `reasoning=none` eliminates reasoning loops; `seed-2.0-mini` was the only model to spot the rope on Guardian #1 p003 |
 
+### Critical `reasoning_effort` & Mode Compatibility Matrix (Measured!)
+
+| Model | `boxes_resize` (`reasoning=none`) | `boxes_resize` (`reasoning=low`) | `integrated_resize` (`reasoning=low`) | `som_text` (`reasoning=none`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **`thinkingmachines/inkling-2-mini`** | *(not needed)* | **BEST** (`98.95%` clean over 17.8K hard pages, `$0.000149/p`) | *(untested)* | **OK** (`$0.000263/p`, long rich descriptions) |
+| **`qwen/qwen4-35b-a3b`** | **DEGRADED** *(merged boxes on `1024`, scrambled `768`)* | **GREAT** (`25/25` OK, `0.906` IoU, `$0.000151/p`) | **AVOID** *(4/25 = 16% hit 6,144-tok reasoning loops!)* | **BEST BUDGET** (`$0.000182–$0.000240/p`, 0 loops) |
+| **`bytedance-seed/seed-2.0-mini`** | *(not tested)* | OK (`25/25`, weaker `0.773` IoU, `$0.000387/p`) | *(not tested)* | **BEST DETAIL** (`$0.000501/p` — only model to spot the rope on Guardian p003!) |
+| **`meta/muse-glimmer-1.5`** | **API ERROR** *(rejects `none`)* | **GREAT** (`25/25`, 0 loops, `$0.000580/p`) | **OK** (`25/25`, 0 loops, `$0.002125/p`) | **API ERROR** *(rejects `reasoning=none`; use `low` or omit)* |
+| **`meta/muse-ember-1.1`** | **API ERROR** *(rejects `none`)* | Mediocre (`24/25`, 1 loop on p003, `$0.000328/p`) | *(avoid)* | **API ERROR** *(rejects `reasoning=none`)* |
+| **`subquadratic/subq-savant-1.5`** | **API ERROR** *(rejects `none`)* | **AVOID** (`20/25`, 5 loops, `0.653` IoU) | *(avoid)* | **API ERROR** *(rejects `reasoning=none`)* |
+| **`particle-ai/particle-1`** | *(not tested)* | Mediocre (`23/25`, 2 loops, `0.802` IoU) | *(avoid)* | OK (`$0.000492/p`, called rope a *"sword"*) |
+| **`google/gemma-4-26b-a4b-it`** | *(poor boxes — 598-tok compression)* | *(poor boxes)* | *(poor boxes)* | **OK** (`$0.000319/p`, 0 loops) |
+| **`google/gemini-2.5-flash-lite`** | *(poor boxes — 562-tok compression)* | *(poor boxes)* | *(poor boxes)* | **OK** (`$0.000578/p`, 0 loops) |
+
+**Rule of thumb:**
+- **Need panel boxes (`boxes_resize`)?** Always use **`--reasoning_effort low`** with `inkling-2-mini` or `qwen4-35b-a3b` (`max_side=1024`). Never use `reasoning=none` for Qwen4 box regression.
+- **Boxes already drawn (`som_text`)?** Use **`--reasoning_effort none`** with `qwen4-35b-a3b`, `inkling-2-mini`, or `seed-2.0-mini` — zero reasoning loops and 3–6× cheaper. (Do **not** pass `--reasoning_effort none` to Meta Muse or SubQ endpoints.)
+
 ---
 
 ## Step-by-Step Windows One-Liners
