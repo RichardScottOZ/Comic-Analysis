@@ -42,6 +42,7 @@ Usage:
 """
 
 import os
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 import json
 import math
 import shutil
@@ -303,10 +304,15 @@ def train_fasterrcnn_v2(args):
 
 def materialize_yolo_dataset(train_parquet: str, val_parquet: str, out_dir: Path) -> Path:
     """
-    Create an Ultralytics-compatible dataset directory using OS hardlinks/copies
-    from Parquet tables exported by build_validated_panel_dataset.py.
+    Create an Ultralytics-compatible dataset directory using zero-copy NTFS/POSIX
+    hardlinks (falling back to copy only across drives) from Parquet tables exported
+    by build_validated_panel_dataset.py / merge_two_teachers_consensus.py.
     """
     import pandas as pd
+    try:
+        from tqdm import tqdm
+    except ImportError:
+        tqdm = lambda it, **kw: it
 
     out_dir.mkdir(parents=True, exist_ok=True)
     for split_name, pq_path in [("train", train_parquet), ("val", val_parquet)]:
@@ -316,20 +322,45 @@ def materialize_yolo_dataset(train_parquet: str, val_parquet: str, out_dir: Path
         img_dir.mkdir(parents=True, exist_ok=True)
         lbl_dir.mkdir(parents=True, exist_ok=True)
 
-        for idx, row in enumerate(df.itertuples(index=False)):
+        existing_imgs = set(os.listdir(img_dir))
+        existing_lbls = set(os.listdir(lbl_dir))
+        n_linked = n_copied = n_reused = n_missing = 0
+
+        print(f"[yolo] Materializing {split_name} split ({len(df):,} pages) -> {out_dir}")
+        for idx, row in enumerate(tqdm(df.itertuples(index=False), total=len(df), desc=f"YOLO {split_name}", unit="img")):
             src = Path(row.image_path)
-            if not src.is_file():
-                continue
             ext = src.suffix.lower() or ".jpg"
             stem = f"{split_name}_{idx:07d}"
-            dst_img = img_dir / f"{stem}{ext}"
-            dst_lbl = lbl_dir / f"{stem}.txt"
-            if not dst_img.exists():
+            img_name = f"{stem}{ext}"
+            lbl_name = f"{stem}.txt"
+            if img_name in existing_imgs and lbl_name in existing_lbls:
+                n_reused += 1
+                continue
+
+            dst_img = img_dir / img_name
+            dst_lbl = lbl_dir / lbl_name
+            if img_name not in existing_imgs:
                 try:
                     os.link(src, dst_img)
+                    n_linked += 1
+                except FileNotFoundError:
+                    n_missing += 1
+                    continue
+                except FileExistsError:
+                    n_reused += 1
                 except OSError:
-                    shutil.copy2(src, dst_img)
+                    try:
+                        shutil.copy2(src, dst_img)
+                        n_copied += 1
+                    except FileNotFoundError:
+                        n_missing += 1
+                        continue
             dst_lbl.write_text(str(row.yolo_labels), encoding="utf-8")
+
+        print(
+            f"[yolo] {split_name} done: linked={n_linked:,} copied={n_copied:,} "
+            f"reused={n_reused:,} missing={n_missing:,}"
+        )
 
     yaml_path = out_dir / "dataset.yaml"
     yaml_path.write_text(
