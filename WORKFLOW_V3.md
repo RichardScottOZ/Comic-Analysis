@@ -77,10 +77,26 @@ python src/tools/train_panel_detector.py --arch yolo --weights yolo11m.pt --trai
 python src/tools/train_panel_detector.py --arch fasterrcnn_v2 --train_coco data/validated_panel_dataset_v1/combined_train_coco.json --val_coco data/validated_panel_dataset_v1/silver_consensus_val_coco.json --work_dir runs/panel_frcnn_v2 --epochs 12 --batch 4 --lr 2e-4
 ```
 
-### Step 5 — Stage 3 & Stage 4 Embedding Retrain (Fixed Pipeline)
-Once the new detector re-boxes your 1.2M pages (~3–5h local FP16 on RTX 4090) and Set-of-Marks recovers failed/mismatched pages:
-- **Stage 3** (`src/version2/train_stage3_vlm.py`): now defaults to symmetric `I↔T` alignment (`1.0`), low page-collapse weights (`0.1 / 0.1`), `LetterboxSquare`, schema-agnostic text (`speakers` + `text_content`), and zero dummy-panel Cluster-1 poisoning.
-- **Stage 4** (`src/version2/train_stage4.py`): now routes all 4 active tasks through `sequence_transformer`, uses cross-page hard negatives + adjacent-panel InfoNCE, and automatically applies a book-level 95/5 split if train == val metadata.
+### Step 5 — Run Trained `YOLO11m` on All 1.2M Pages & Reconcile Existing Gemini Cache (`$0`, ~3–4h local)
+Reuses ~70–80% of your existing `E:\vlm_cache` Gemini descriptions verbatim (swapping in crisp `YOLO11m` boxes + preserving R-CNN character/face/text boxes!) into `E:\vlm_cache_v3`, and queues **only** failed/unmatched pages (~200K) into `som_recovery_queue.jsonl`.
+
+```bat
+python src/tools/batch_yolo_reconcile_v3.py --weights runs/panel_yolo11m/train/weights/best.pt --manifest manifests/master_manifest_20251229.csv --pss_labels pss_labels_v1.json --vlm_cache E:/vlm_cache --rcnn_root E:/Comic_Analysis_Results_v2/stage3_json --output_vlm_v3 E:/vlm_cache_v3 --recovery_queue data/validated_panel_dataset_v1/som_recovery_queue.jsonl --batch 32 --imgsz 960
+```
+
+### Step 6 — Set-of-Marks Semantic Recovery on Unmatched Pages Only (`~$42` Qwen4 / `~$100` Seed 2.0 Mini)
+Draws numbered red `YOLO11m` boxes (`1..N`) onto `1024px` images and writes recovered JSONs directly into `E:\vlm_cache_v3` so Stage 3 reads one unified, 100%-clean v3 cache.
+
+```bat
+python src/tools/batch_som_recovery_v3.py --queue_jsonl data/validated_panel_dataset_v1/som_recovery_queue.jsonl --output_vlm_v3 E:/vlm_cache_v3 --model qwen/qwen4-35b-a3b --workers 8 --max_cost_usd 50.0
+```
+
+*(For maximum visual detail — e.g. catching fine details like the Guardian p003 rope — swap `--model bytedance-seed/seed-2.0-mini --max_cost_usd 110.0`.)*
+
+### Step 7 — Stage 3 & Stage 4 Embedding Retrain (Fixed Pipeline)
+Point `--vlm_cache_dir E:/vlm_cache_v3` directly into the bug-fixed Stage 3 & Stage 4 scripts:
+- **Stage 3** (`src/version2/train_stage3_vlm.py`): defaults to symmetric `I↔T` alignment (`1.0`), low page-collapse weights (`0.1 / 0.1`), `LetterboxSquare`, schema-agnostic text (`speakers` + `text_content` seamlessly mixing reused Gemini + SoM pages!), and zero dummy-panel Cluster-1 poisoning.
+- **Stage 4** (`src/version2/train_stage4.py`): routes all 4 active tasks through `sequence_transformer`, uses cross-page hard negatives + adjacent-panel InfoNCE, and automatically applies a book-level 95/5 split if train == val metadata.
 - **Verify tests anytime:**
 ```bat
 set KMP_DUPLICATE_LIB_OK=TRUE && pytest -v src/tests/test_stage3_stage4_and_dataset_fixes.py

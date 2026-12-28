@@ -41,6 +41,11 @@ from batch_qwen_boxes_teacher import (
     _normalize_key,
 )
 from merge_two_teachers_consensus import merge_two_teachers
+from batch_yolo_reconcile_v3 import (
+    sort_boxes_reading_order,
+    reconcile_page_with_yolo,
+)
+from batch_som_recovery_v3 import bind_som_response_to_boxes
 
 
 # ---------------------------------------------------------------------------
@@ -369,3 +374,69 @@ def test_merge_two_teachers_consensus_filters_disagreements_and_merges_silver(tm
     assert (out_dir / "combined_train.parquet").is_file()
     assert (out_dir / "combined_train_coco.json").is_file()
     assert (out_dir / "teacher_disagreements.csv").is_file()
+
+
+def test_step5_yolo_reconciliation_reuses_matched_gemini_and_queues_mismatched():
+    # Reading order: two top panels + one bottom wide panel (fed out of order)
+    yolo_boxes = [
+        [50, 520, 900, 420],   # bottom panel
+        [520, 50, 420, 420],   # top-right
+        [50, 50, 420, 420],    # top-left
+    ]
+    ordered = sort_boxes_reading_order(yolo_boxes, page_h=1000.0)
+    assert ordered[0][0] == 50 and ordered[0][1] == 50
+    assert ordered[1][0] == 520 and ordered[1][1] == 50
+    assert ordered[2][1] == 520
+
+    # Existing Gemini cache with slightly looser boxes + dialogue -> MUST reuse for $0!
+    gemini_good = {
+        "overall_summary": "Hero leaps across rooftops.",
+        "panels": [
+            {"panel_number": 1, "box_2d": [45, 45, 475, 475], "description": "Top left panel", "text_content": [{"text": "GO!"}]},
+            {"panel_number": 2, "box_2d": [45, 515, 475, 945], "description": "Top right panel"},
+            {"panel_number": 3, "box_2d": [515, 45, 945, 955], "description": "Wide bottom panel"},
+        ],
+    }
+    rcnn_data = {"detections": [{"label": "face", "box_xyxy": [100, 100, 200, 200]}]}
+    dec, payload = reconcile_page_with_yolo("Book/p001", "E:/Book/p001.jpg", 1000, 1000, yolo_boxes, gemini_good, rcnn_data, min_iou=0.55)
+    assert dec == "reused_gemini"
+    assert payload["v3_source"] == "reused_gemini_with_yolo_boxes"
+    assert len(payload["panels"]) == 3
+    assert payload["panels"][0]["description"] == "Top left panel"
+    assert payload["panels"][0]["box_2d"] == [50, 50, 470, 470]
+    assert len(payload["panels"][0]["rcnn_faces"]) == 1
+
+    # Failed Gemini cache (0 panels / summary_only) -> MUST queue for Set-of-Marks!
+    gemini_failed = {"overall_summary": "Only summary", "panels": []}
+    dec2, qrec = reconcile_page_with_yolo("Book/p002", "E:/Book/p002.jpg", 1000, 1000, yolo_boxes, gemini_failed)
+    assert dec2 == "needs_som_recovery"
+    assert qrec["num_panels"] == 3 and len(qrec["yolo_boxes_norm_1000"]) == 3
+
+
+def test_step6_som_recovery_binds_numbered_panels_to_exact_yolo_boxes():
+    qrec = {
+        "canonical_id": "Book/p002",
+        "width": 1000,
+        "height": 1500,
+        "yolo_boxes_norm_1000": [[40, 50, 480, 950], [500, 50, 960, 950]],
+        "rcnn_attached": [{"rcnn_faces": [[100, 100, 50, 50]]}, {}],
+        "reason": "vlm_empty_or_summary_only",
+    }
+    # Simulate VLM returning numbered panels out of order
+    resp = {
+        "overall_summary": "Two-panel dramatic confrontation.",
+        "panels": [
+            {"panel_number": 2, "caption": "Reply", "description": "Villain laughs", "speakers": [{"character": "V", "dialogue": "Never!"}]},
+            {"panel_number": 1, "caption": "Challenge", "description": "Hero points", "speakers": [{"character": "H", "dialogue": "Stop!"}]},
+        ],
+    }
+    bound = bind_som_response_to_boxes(qrec, resp, "qwen/qwen4-35b-a3b", {"cost": 0.0002})
+    assert bound is not None
+    assert bound["v3_source"] == "som_recovery"
+    assert bound["panels"][0]["panel_number"] == 1
+    assert bound["panels"][0]["box_2d"] == [40, 50, 480, 950]
+    assert bound["panels"][0]["description"] == "Hero points"
+    assert bound["panels"][0]["rcnn_faces"] == [[100, 100, 50, 50]]
+    assert bound["panels"][1]["panel_number"] == 2
+    assert bound["panels"][1]["box_2d"] == [500, 50, 960, 950]
+    assert bound["panels"][1]["description"] == "Villain laughs"
