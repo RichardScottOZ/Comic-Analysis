@@ -351,8 +351,8 @@ Return ONLY valid JSON with this structure:
 }
 """
 
-def analyze_comic_page(image_path, model, api_key, temperature=None, timeout=120, rcnn_json_path=None, include_grounding=False, provider=None, max_tokens=8192, max_side=None, jpeg_quality=85, boxes_only=False, som_boxes_norm_1000=None, reasoning_effort=None):
-    """Sends image to OpenRouter API (or compatible)."""
+def analyze_comic_page(image_path, model, api_key, temperature=None, timeout=120, rcnn_json_path=None, include_grounding=False, provider=None, max_tokens=8192, max_side=None, jpeg_quality=85, boxes_only=False, som_boxes_norm_1000=None, reasoning_effort=None, base_url=None):
+    """Sends image to OpenRouter API or any OpenAI-compatible local server (e.g. llama-server / vLLM)."""
     try:
         # Determine prompt & image encoding strategy
         if som_boxes_norm_1000 is not None:
@@ -379,12 +379,20 @@ def analyze_comic_page(image_path, model, api_key, temperature=None, timeout=120
             image_data_uri = encode_image_to_data_uri(
                 image_path, max_side=max_side, jpeg_quality=jpeg_quality
             )
+        is_openrouter = (not base_url) or ("openrouter.ai" in base_url)
+        endpoint = (
+            "https://openrouter.ai/api/v1/chat/completions"
+            if not base_url
+            else (base_url if base_url.rstrip("/").endswith("/chat/completions") else f"{base_url.rstrip('/')}/chat/completions")
+        )
         headers = {
-            "Authorization": f"Bearer {api_key}", 
+            "Authorization": f"Bearer {api_key or 'local'}",
             "Content-Type": "application/json",
-            "HTTP-Referer": "https://github.com/RichardScottOZ/Comic-Analysis", # Required by OpenRouter
-            "X-Title": "Comic Analysis"
         }
+        if is_openrouter:
+            headers["HTTP-Referer"] = "https://github.com/RichardScottOZ/Comic-Analysis"
+            headers["X-Title"] = "Comic Analysis"
+
         data = {
             "model": model,
             "messages": [
@@ -397,25 +405,26 @@ def analyze_comic_page(image_path, model, api_key, temperature=None, timeout=120
                 }
             ],
             "max_tokens": max_tokens,
-            "safetySettings": [
+        }
+        if is_openrouter:
+            data["safetySettings"] = [
                 {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
                 {"category": "HARM_CATEGORY_HATE_SPEECH", "threshold": "BLOCK_NONE"},
                 {"category": "HARM_CATEGORY_SEXUALLY_EXPLICIT", "threshold": "BLOCK_NONE"},
                 {"category": "HARM_CATEGORY_DANGEROUS_CONTENT", "threshold": "BLOCK_NONE"}
             ]
-        }
         
         if temperature is not None:
             data["temperature"] = temperature
 
-        if reasoning_effort is not None:
+        if reasoning_effort is not None and is_openrouter:
             data["reasoning"] = {"effort": reasoning_effort}
             
-        if provider:
+        if provider and is_openrouter:
             data["provider"] = {"order": [provider], "allow_fallbacks": False}
         
         response = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions", 
+            endpoint,
             headers=headers, 
             json=data, 
             timeout=timeout

@@ -124,11 +124,14 @@ def main():
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--max_cost_usd", type=float, default=50.0, help="Hard spend guard in USD")
+    parser.add_argument("--base_url", type=str, default=None,
+                        help="Optional OpenAI-compatible base URL for $0 local solar runs (e.g. http://localhost:8080/v1)")
     parser.add_argument("--api_key", type=str, default=os.environ.get("OPENROUTER_API_KEY"))
     args = parser.parse_args()
 
-    if not args.api_key:
-        parser.error("Provide --api_key or set OPENROUTER_API_KEY")
+    if not args.api_key and not args.base_url:
+        parser.error("Provide --api_key / OPENROUTER_API_KEY, or --base_url for a local OpenAI-compatible server")
+    effective_api_key = args.api_key or "local"
 
     out_v3 = Path(args.output_vlm_v3)
     out_v3.mkdir(parents=True, exist_ok=True)
@@ -197,13 +200,14 @@ def main():
             last_res = analyze_comic_page(
                 image_path=img_path,
                 model=args.model,
-                api_key=args.api_key,
+                api_key=effective_api_key,
                 timeout=args.timeout,
                 max_tokens=args.max_tokens,
                 max_side=args.max_side,
                 jpeg_quality=args.jpeg_quality,
                 som_boxes_norm_1000=boxes,
                 reasoning_effort=reasoning_arg,
+                base_url=args.base_url,
             )
             if last_res.get("status") == "success":
                 break
