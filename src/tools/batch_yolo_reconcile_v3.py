@@ -25,6 +25,7 @@ Usage (single line):
 """
 
 import os
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 import sys
 import csv
 import json
@@ -344,15 +345,37 @@ def main():
             if not batch_paths:
                 continue
 
-            results = model.predict(
-                source=batch_paths,
-                imgsz=args.imgsz,
-                conf=args.conf,
-                iou=args.nms_iou,
-                device=args.gpu,
-                half=True,
-                verbose=False,
-            )
+            try:
+                results = model.predict(
+                    source=batch_paths,
+                    imgsz=args.imgsz,
+                    conf=args.conf,
+                    iou=args.nms_iou,
+                    device=args.gpu,
+                    half=True,
+                    verbose=False,
+                )
+            except Exception:
+                # Crash-proof fallback: isolate any single corrupt image in the batch
+                results = []
+                good_cids, good_paths = [], []
+                for cid_i, p_i in zip(batch_cids, batch_paths):
+                    try:
+                        r_i = model.predict(
+                            source=[p_i],
+                            imgsz=args.imgsz,
+                            conf=args.conf,
+                            iou=args.nms_iou,
+                            device=args.gpu,
+                            half=True,
+                            verbose=False,
+                        )
+                        results.append(r_i[0])
+                        good_cids.append(cid_i)
+                        good_paths.append(p_i)
+                    except Exception:
+                        counts["io_err"] += 1
+                batch_cids, batch_paths = good_cids, good_paths
 
             for cid, img_path, res in zip(batch_cids, batch_paths, results):
                 h, w = res.orig_shape
