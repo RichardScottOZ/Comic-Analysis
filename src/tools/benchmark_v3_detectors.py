@@ -185,7 +185,7 @@ def run_yolo_eval(
             preds_by_img[iid] = plist
 
     elapsed = max(time.time() - t0, 1e-6)
-    metrics = evaluate_coco_predictions(gt_by_img, preds_by_img, conf_thresh_for_count=count_conf_thr)
+    metrics = evaluate_coco_predictions(gt_by_img, preds_by_img, count_conf_thr=count_conf_thr)
     metrics["pages"] = len(items)
     metrics["fps"] = round(len(items) / elapsed, 2)
     metrics["panel_class_id"] = panel_cls
