@@ -89,7 +89,93 @@ def process_page_som_v4(task_data: Dict) -> Dict:
         s = re.sub(r'(\d)"(\s*")', r"\1, \2", s)
         s = re.sub(r'(\])"(\s*")', r"\1, \2", s)
         s = re.sub(r'(})"(\s*")', r"\1, \2", s)
+        s = re.sub(r'(true)"(\s*")', r"\1, \2", s)
+        s = re.sub(r'(false)"(\s*")', r"\1, \2", s)
+        s = re.sub(r'(null)"(\s*")', r"\1, \2", s)
         s = re.sub(r'(")("\s*\n\s*")', r"\1,\2", s)
+
+        # Iterative inner-quote & inline-value repair ported from batch_vlm_analysis_lithops_v2.py
+        try:
+            def _last_unescaped_quote(txt: str, before_pos: int, max_lookback: int = 200) -> int:
+                search_from = max(0, before_pos - max_lookback)
+                for k in range(min(before_pos, len(txt)) - 1, search_from - 1, -1):
+                    if txt[k] == '"':
+                        bs = 0
+                        j = k - 1
+                        while j >= 0 and txt[j] == "\\":
+                            bs += 1
+                            j -= 1
+                        if bs % 2 == 0:
+                            return k
+                return -1
+
+            def _is_structural_quote(txt: str, q_pos: int) -> bool:
+                j = q_pos - 1
+                while j >= 0 and txt[j] in " \t":
+                    j -= 1
+                if j < 0:
+                    return True
+                return txt[j] in "{[,\n\r"
+
+            for _ in range(100):
+                try:
+                    _json.loads(s, strict=False)
+                    break
+                except _json.JSONDecodeError as e:
+                    err_msg = str(e)
+                    pos = e.pos
+                    if "Expecting ',' delimiter" in err_msg:
+                        if 0 <= pos < len(s) and s[pos] == '"':
+                            s = s[:pos] + '\\"' + s[pos + 1 :]
+                        elif 0 <= pos < len(s) and s[pos] not in ':{}[],\\"':
+                            last_q = _last_unescaped_quote(s, pos)
+                            if last_q >= 0:
+                                s = s[:last_q] + '\\"' + s[last_q + 1 :]
+                            else:
+                                break
+                        else:
+                            break
+                    elif "Expecting property name enclosed in double quotes" in err_msg:
+                        if 0 <= pos < len(s) and s[pos] not in ':{}[],\\"':
+                            last_q = _last_unescaped_quote(s, pos)
+                            if last_q >= 0 and not _is_structural_quote(s, last_q):
+                                s = s[:last_q] + '\\"' + s[last_q + 1 :]
+                            else:
+                                break
+                        else:
+                            break
+                    elif "Expecting ':' delimiter" in err_msg:
+                        if 0 <= pos < len(s) and s[pos] == '"':
+                            s = s[:pos] + '\\"' + s[pos + 1 :]
+                        elif (
+                            0 <= pos < len(s)
+                            and s[pos] not in ':{}[],\\"'
+                            and (len(s) - pos) > 200
+                        ):
+                            last_q = _last_unescaped_quote(s, pos)
+                            if last_q >= 0 and not _is_structural_quote(s, last_q):
+                                s = s[:last_q] + '\\"' + s[last_q + 1 :]
+                            else:
+                                break
+                        else:
+                            break
+                    elif "Expecting value" in err_msg:
+                        before = s[:pos].rstrip()
+                        if before and before[-1] == ",":
+                            s = before[:-1] + s[pos:]
+                        elif s[pos : pos + 4] == "None":
+                            s = s[:pos] + "null" + s[pos + 4 :]
+                        elif s[pos : pos + 9] == "undefined":
+                            s = s[:pos] + "null" + s[pos + 9 :]
+                        elif s[pos : pos + 3] == "NaN":
+                            s = s[:pos] + "null" + s[pos + 3 :]
+                        else:
+                            break
+                    else:
+                        break
+        except Exception:
+            pass
+
         s = re.sub(r",\s*([}\]])", r"\1", s)
         # Close truncated structures cleanly in stack order
         stk, in_s, esc = [], False, False
