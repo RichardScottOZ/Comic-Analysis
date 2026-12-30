@@ -431,6 +431,7 @@ def main():
     import lithops
     import urllib3
     urllib3.disable_warnings(urllib3.exceptions.HTTPWarning)
+    logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)
 
     fexec = lithops.FunctionExecutor(config_file=os.path.expanduser(args.config), workers=args.workers)
     total_spent = 0.0
