@@ -330,65 +330,78 @@ def process_page_som_v4(task_data: Dict) -> Dict:
         if reasoning_effort and str(reasoning_effort).lower() != "omit":
             payload["reasoning"] = {"effort": reasoning_effort}
 
-        api_res = None
-        last_error = "Unknown Error"
-        for attempt in range(3):
-            try:
-                api_res = requests.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    headers=headers,
-                    json=payload,
-                    timeout=timeout,
-                )
-                if api_res.status_code == 429:
-                    last_error = "HTTP 429 Rate Limit"
-                    _time.sleep(15 * (attempt + 1) + _random.uniform(0, 10))
-                    continue
-                if api_res.status_code >= 500:
-                    last_error = f"HTTP {api_res.status_code}: {api_res.text[:200]}"
-                    _time.sleep(5 * (attempt + 1) + _random.uniform(0, 5))
-                    continue
-                if api_res.status_code != 200:
-                    last_error = f"HTTP {api_res.status_code}: {api_res.text[:400]}"
+        total_cost_usd = 0.0
+        usage = {}
+        parsed = None
+        raw_panels = None
+        parse_err = None
+
+        # Up to 2 attempts for stochastic JSON parse glitches / empty panels
+        for parse_attempt in range(2):
+            api_res = None
+            last_error = "Unknown Error"
+            for attempt in range(3):
+                try:
+                    api_res = requests.post(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        headers=headers,
+                        json=payload,
+                        timeout=timeout,
+                    )
+                    if api_res.status_code == 429:
+                        last_error = "HTTP 429 Rate Limit"
+                        _time.sleep(15 * (attempt + 1) + _random.uniform(0, 10))
+                        continue
+                    if api_res.status_code >= 500:
+                        last_error = f"HTTP {api_res.status_code}: {api_res.text[:200]}"
+                        _time.sleep(5 * (attempt + 1) + _random.uniform(0, 5))
+                        continue
+                    if api_res.status_code != 200:
+                        last_error = f"HTTP {api_res.status_code}: {api_res.text[:400]}"
+                        break
+                    last_error = None
                     break
-                last_error = None
-                break
-            except Exception as e:
-                last_error = f"Request Exception: {e}"
-                _time.sleep(5)
+                except Exception as e:
+                    last_error = f"Request Exception: {e}"
+                    _time.sleep(5)
 
-        if last_error:
-            return {"status": "error", "canonical_id": canonical_id, "error": last_error, "cost_usd": 0.0}
+            if last_error:
+                return {"status": "error", "canonical_id": canonical_id, "error": last_error, "cost_usd": total_cost_usd}
 
-        res_json = api_res.json()
-        usage = res_json.get("usage") or {}
-        cost_usd = float(usage.get("cost", 0.0))
-        choice = (res_json.get("choices") or [{}])[0]
-        content = (choice.get("message") or {}).get("content") or ""
-        if isinstance(content, list):
-            content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+            res_json = api_res.json()
+            usage = res_json.get("usage") or {}
+            total_cost_usd += float(usage.get("cost", 0.0))
+            choice = (res_json.get("choices") or [{}])[0]
+            content = (choice.get("message") or {}).get("content") or ""
+            if isinstance(content, list):
+                content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
 
-        try:
-            parsed = _json.loads(content, strict=False)
-        except Exception:
-            repaired = _repair_json(content)
+            parsed = None
             try:
-                parsed = _json.loads(repaired, strict=False)
-            except Exception as pe:
-                return {
-                    "status": "error",
-                    "canonical_id": canonical_id,
-                    "error": f"JSON Parse Failure: {pe}",
-                    "usage": usage,
-                    "cost_usd": cost_usd,
-                }
+                parsed = _json.loads(content, strict=False)
+            except Exception:
+                repaired = _repair_json(content)
+                try:
+                    parsed = _json.loads(repaired, strict=False)
+                except Exception as pe:
+                    parse_err = f"JSON Parse Failure: {pe}"
 
-        raw_panels = parsed.get("panels") if isinstance(parsed, dict) else None
-        if not isinstance(raw_panels, list) or not raw_panels:
+            if parsed is not None:
+                raw_panels = parsed.get("panels") if isinstance(parsed, dict) else None
+                if isinstance(raw_panels, list) and raw_panels:
+                    parse_err = None
+                    break
+                parse_err = "Empty panels array in VLM response"
+
+            if parse_attempt == 0:
+                _time.sleep(1.5)
+
+        cost_usd = total_cost_usd
+        if parse_err is not None or not isinstance(raw_panels, list) or not raw_panels:
             return {
                 "status": "error",
                 "canonical_id": canonical_id,
-                "error": "Empty panels array in VLM response",
+                "error": parse_err or "Empty panels array in VLM response",
                 "usage": usage,
                 "cost_usd": cost_usd,
             }
