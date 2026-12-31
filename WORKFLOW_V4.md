@@ -158,15 +158,17 @@ python src/version2/sync_vlm_cache.py --bucket calibrecomics-extracted --prefix 
 *(Verify final local JSON count, panel coverage, and remaining error rate before embedding.)*
 
 ### Step 3 — Precompute Unified `EmbeddingGemma-2` Stage 3 Zarr (`st-gemma2`, `$0`)
-Build and run `src/version2/precompute_stage3_gemma2_v4.py`:
-- **Model:** `google/embeddinggemma-2` (`audio_config=None`, `bf16`, `max_soft_tokens=140`, `batch=64`, length-sorted batches, multi-worker PIL crop loader from `E:\` using `v4_yolo11m_boxes.jsonl` + `E:\vlm_cache_v4`).
-- **Outputs:** Resumable `E:\v4_stage3_embeddings.zarr` (`panel_embeddings [N_pages, 16, 768]` in `float16`, `panel_masks [N_pages, 16]`, `panel_boxes [N_pages, 16, 4]`) + `v4_stage3_metadata.json`.
-- **Runtime:** ~`42–48 h` total at `140` soft tokens (or ~`25–27 h` if switching to `70` soft tokens); fully resumable by page chunk, `5.8 GB` VRAM.
+Run `src/version2/precompute_stage3_gemma2_v4.py` (tested end-to-end on 1,500 real V4 pages = 7,717 panels, `0` errors, `--resume` verified):
+```bat
+set KMP_DUPLICATE_LIB_OK=TRUE && python src/version2/precompute_stage3_gemma2_v4.py --boxes_jsonl data/validated_panel_dataset_v1/v4_yolo11m_boxes.jsonl --vlm_cache_dir E:/vlm_cache_v4 --output_zarr E:/v4_stage3_embeddings.zarr --output_metadata E:/v4_stage3_metadata.json --soft_tokens 140 --batch_size 64 --chunk_pages 128 --io_workers 4 --max_text_chars 1000 --resume --local_files_only
+```
+- **Outputs:** Resumable Zarr v2 `E:\v4_stage3_embeddings.zarr` (`panel_embeddings [N_pages, 16, 768]` in `float16`, `panel_masks [N_pages, 16]`, `panel_boxes [N_pages, 16, 4]`, `done_mask [N_pages]`) + `E:\v4_stage3_metadata.json`.
+- **Runtime:** ~`55–65 h` end-to-end (including USB HDD `E:\` JPEG reads) at `140` soft tokens, or ~`27–32 h` with `--soft_tokens 70`; fully resumable via `--resume`, `5.8 GB` VRAM.
 
 ### Step 4 — Train Clean V4 Stage 4 Sequence Transformer (`caption3`, `$0`)
-Run `src/version2/train_stage4.py` directly on `E:\v4_stage3_embeddings.zarr` with book-level 95/5 split and `--d_model 768` (or `512` if using MRL truncation), then export `E:\v4_stage4_embeddings.zarr`:
+Run `src/version2/train_stage4.py` directly on `E:\v4_stage3_embeddings.zarr` with book-level 95/5 split and `--d_model 768` (or `512` if using `--truncate_dim 512`), then export `E:\v4_stage4_embeddings.zarr`:
 ```bat
-set KMP_DUPLICATE_LIB_OK=TRUE && python src/version2/train_stage4.py --train_embeddings E:/v4_stage3_embeddings.zarr --train_metadata v4_stage3_metadata.json --val_embeddings E:/v4_stage3_embeddings.zarr --val_metadata v4_stage3_metadata.json --d_model 768 --batch_size 64 --epochs 20 --output_dir checkpoints/stage4_v4
+set KMP_DUPLICATE_LIB_OK=TRUE && python src/version2/train_stage4.py --train_embeddings E:/v4_stage3_embeddings.zarr --train_metadata E:/v4_stage3_metadata.json --val_embeddings E:/v4_stage3_embeddings.zarr --val_metadata E:/v4_stage3_metadata.json --d_model 768 --batch_size 64 --epochs 20 --checkpoint_dir checkpoints/stage4_v4
 ```
 
 ### Step 5 — Wire V4 Search UI & S3 Cleanup (`$0`)
