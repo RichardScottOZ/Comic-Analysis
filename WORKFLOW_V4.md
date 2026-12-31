@@ -117,30 +117,58 @@ Tested on the exact same `1,000` real V4 panel crops (`439M`, `audio_config=None
 
 ---
 
-## 4. Recommended Clean V4 Stage 3 & Stage 4 Architectures
+## 4. Final Clean V4 Architecture Decision (`EmbeddingGemma-2` Unified Backbone)
 
-Depending on compute budget and target use-case, we now have **two empirically validated paths**:
+Because our downstream goals are **semantic panel/page search** (`search_server_stage4.py`: text, image, and multimodal queries) and **Stage 4 sequential/narrative intelligence** (Reading Order, Visual/Text Closure, Panel Picking, Dialogue Alignment — where [STAGE3_TRAINING_ADJUSTMENT.md](STAGE3_TRAINING_ADJUSTMENT.md) explicitly fought *against* generic page/art-style dominance), the decision is unanimous:
 
-### Track A — Fast End-to-End Stage 3 Trainer (Native `caption3`, Zero Env Changes)
-Best when training Stage 3's domain-adapted multi-branch fusion live on `E:\vlm_cache_v4`:
-- **Text Branch:** Swap `all-MiniLM-L6-v2` (384d) → **`google/embeddinggemma-300m`** (768d, `bf16`, mean pooling) — `+9.1 pts` retrieval, `3.3h` precompute or live frozen backbone in `caption3`.
-- **Visual Branch:** Upgrade `google/siglip-base-patch16-224` → **`google/siglip-so400m-patch14-384`** (or keep `siglip-base` + `ResNet50` if training speed is paramount; `so400m` adds `+13.7 pts` Img→Desc, `+33.3 pts` Img→Dial, `+11.0 pts` Cross-Page Series identity).
-- **Layout Branch:** Keep `CompositionEncoder` (`bbox`, area, aspect ratio, reading order).
-
-### Track B — Unified Multimodal Backbone & Comic Search Index (Isolated `st-gemma2` Env)
-Best for **zero-shot cross-modal comic search**, **image-only inference on new comics**, and **maximum narrative accuracy (`Adj@5 = 0.634–0.667`)** feeding Stage 4's Sequence Transformer:
-- **Unified Multimodal Branch:** Offline one-time precomputation with **`google/embeddinggemma-2`** (`config_kwargs={"audio_config": None}`, `dtype=torch.bfloat16`, **`max_soft_tokens=140`, `batch=64`** — or `max_soft_tokens=70` for a 1-day pass!) outputting 768-d (or MRL 512-d/256-d) Joint `[Image + V4 Text]` embeddings (`~47.6 h` at `140` tokens / `~27.2 h` at `70` tokens for all 5.8M panels), which remain **98.2% R@1 / 100.0% R@5** aligned with raw `Image-Only` queries at zero VLM cost.
-- **Optional Art-Style Companion:** Pair with lightweight `ResNet50` or `SigLIP-so400m` if cross-series art-style clustering is a primary goal, plus Layout features for Stage 4 (`train_stage4.py`).
+- **Adopt `google/embeddinggemma-2` (`439M`, `config_kwargs={"audio_config": None}`, `dtype=torch.bfloat16`, `max_soft_tokens=140`, `batch=64`) as the single Stage 3 panel embedding engine**, replacing **`SigLIP`**, **`ResNet50`**, and **`all-MiniLM-L6-v2` / `Qwen`** in one clean model.
+- **Zero separate Stage 3 contrastive training needed:** Out of the box, Joint `[Image + V4 Text]` embeddings hit **`Adj@5 = 0.634`** (vs `0.405` SigLIP-base / `0.426` text-only `embeddinggemma-300m`), **`88.1%` native speech-bubble OCR (`Img→Dial R@1`)**, and **`98.2% R@1` / `100.0% R@5`** alignment with **Image-Only** queries — so raw un-captioned comics can be queried or embedded at inference time at `$0` VLM cost in the exact same vector space.
+- **Storage & Dimension Choice:** Native **`768d` (`float16`)** (`~23.8 GB` for `968K × 16` Zarr slots) or **MRL `512d` (`float16`)** (`~15.9 GB`, `<0.2%` quality loss, drop-in match for Stage 4's default `--d_model 512`).
+- **Fallback / Pure Text Jobs Only:** Keep `google/embeddinggemma-300m` in `caption3` only if you ever need a fast pure-text-only encoder without images (`3.3 h` for 5.8M panels).
 
 ---
 
 ## 5. Conda Environment Isolation Policy
 
 **Do NOT upgrade `sentence-transformers>=6.1.0` inside `caption3`.**
-A `pip --dry-run` confirmed it forces `transformers 4.57.1 → 5.27.1` (major breaking jump) alongside `huggingface-hub 2.x`. Keep both environments clean and separate:
+A `pip --dry-run` confirmed it forces `transformers 4.57.1 → 5.27.1` (major breaking jump) alongside `huggingface-hub 2.x`. Keep environments cleanly separated:
 
 | Conda Env | Python / PyTorch / HF Stack | Used For |
 | :--- | :--- | :--- |
-| **`caption3`** | PyTorch `2.6.0+cu124`, `transformers 4.57.1`, `sentence-transformers 5.1.2`, `ultralytics 8.3.86` | `YOLO11m v3`, `google/embeddinggemma-300m`, `SigLIP`, Stage 3/4 training |
-| **`st-gemma2`** | Python `3.11`, PyTorch `2.14.1+cu126`, `transformers 5.27.1`, `sentence-transformers 6.3.0` | `google/embeddinggemma-2` (text, image-only, joint multimodal, MRL) |
+| **`caption3`** | PyTorch `2.6.0+cu124`, `transformers 4.57.1`, `sentence-transformers 5.1.2`, `ultralytics 8.3.86` | `YOLO11m v3`, Stage 4 training (`train_stage4.py`), `google/embeddinggemma-300m` |
+| **`st-gemma2`** | Python `3.11`, PyTorch `2.14.1+cu126`, `transformers 5.27.1`, `sentence-transformers 6.3.0` | `google/embeddinggemma-2` V4 panel embedding precompute & multimodal search queries |
 | **`comicanalysis` (WSL)** | Lithops `3.6.2`, `boto3` | AWS Lambda S3→S3 V4 SoM pipeline (`batch_som_v4_lithops.py`) |
+
+---
+
+## 6. Tomorrow's Execution Plan (Once Lithops Pass 1 Finishes)
+
+*Status as of Dec 31 13:40: Pass 1 cruising past chunk 386 (`~220K+` of `968,843` pages complete; ETA ~4:00–5:00 AM Jan 1).*
+
+### Step 1 — Pass 2 Healer (~12 min, `~$6`, WSL `(comicanalysis)`)
+Re-run the exact same command. It skips all completed S3 keys and automatically picks up commit `7744fc8` (1× in-Lambda retry on JSON parse / empty panels) to recover the ~1% stragglers:
+```bash
+python src/version2/batch_som_v4_lithops.py --boxes-jsonl data/validated_panel_dataset_v1/v4_yolo11m_boxes.jsonl --output-bucket calibrecomics-extracted --output-prefix vlm_analysis_v4 --model bytedance-seed/seed-2.0-mini --workers 200 --batch-size 500 --max-cost-usd 850.0 --chunk-cooldown 10 --jitter 3
+```
+
+### Step 2 — Sync Clean V4 JSONs to `E:\vlm_cache_v4` (~15–20 min, `$0`, Windows `(caption3)`)
+```bat
+python src/version2/sync_vlm_cache.py --bucket calibrecomics-extracted --prefix vlm_analysis_v4 --output-dir E:\vlm_cache_v4 --workers 32
+```
+*(Verify final local JSON count, panel coverage, and remaining error rate before embedding.)*
+
+### Step 3 — Precompute Unified `EmbeddingGemma-2` Stage 3 Zarr (`st-gemma2`, `$0`)
+Build and run `src/version2/precompute_stage3_gemma2_v4.py`:
+- **Model:** `google/embeddinggemma-2` (`audio_config=None`, `bf16`, `max_soft_tokens=140`, `batch=64`, length-sorted batches, multi-worker PIL crop loader from `E:\` using `v4_yolo11m_boxes.jsonl` + `E:\vlm_cache_v4`).
+- **Outputs:** Resumable `E:\v4_stage3_embeddings.zarr` (`panel_embeddings [N_pages, 16, 768]` in `float16`, `panel_masks [N_pages, 16]`, `panel_boxes [N_pages, 16, 4]`) + `v4_stage3_metadata.json`.
+- **Runtime:** ~`42–48 h` total at `140` soft tokens (or ~`25–27 h` if switching to `70` soft tokens); fully resumable by page chunk, `5.8 GB` VRAM.
+
+### Step 4 — Train Clean V4 Stage 4 Sequence Transformer (`caption3`, `$0`)
+Run `src/version2/train_stage4.py` directly on `E:\v4_stage3_embeddings.zarr` with book-level 95/5 split and `--d_model 768` (or `512` if using MRL truncation), then export `E:\v4_stage4_embeddings.zarr`:
+```bat
+set KMP_DUPLICATE_LIB_OK=TRUE && python src/version2/train_stage4.py --train_embeddings E:/v4_stage3_embeddings.zarr --train_metadata v4_stage3_metadata.json --val_embeddings E:/v4_stage3_embeddings.zarr --val_metadata v4_stage3_metadata.json --d_model 768 --batch_size 64 --epochs 20 --output_dir checkpoints/stage4_v4
+```
+
+### Step 5 — Wire V4 Search UI & S3 Cleanup (`$0`)
+- Point `src/version2/interface/search_server_stage4.py` / `search_utils_vlm.py` at `google/embeddinggemma-2` query encoding (in `st-gemma2`) + `E:\v4_stage3_embeddings.zarr` / `E:\v4_stage4_embeddings.zarr` + `E:\vlm_cache_v4`.
+- Optional S3 cleanup: delete temporary test prefixes (`s3://calibrecomics-extracted/lm_analysis_v4/` and `vlm_analysis_v4_*_test/`).
