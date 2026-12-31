@@ -38,9 +38,10 @@ class PositionalEncoding(nn.Module):
     Uses sinusoidal encoding to preserve sequential information.
     """
     
-    def __init__(self, d_model: int, max_len: int = 32, dropout: float = 0.1):
+    def __init__(self, d_model: int, max_len: int = 32, dropout: float = 0.1, pe_scale: float = 0.25):
         super().__init__()
         self.dropout = nn.Dropout(p=dropout)
+        self.pe_scale = pe_scale
         
         # Create positional encoding matrix
         pe = torch.zeros(max_len, d_model)
@@ -62,7 +63,7 @@ class PositionalEncoding(nn.Module):
         Returns:
             (B, N, D) panel embeddings with positional encoding
         """
-        x = x + self.pe[:, :x.size(1), :]
+        x = x + self.pe_scale * self.pe[:, :x.size(1), :]
         return self.dropout(x)
 
 
@@ -91,9 +92,12 @@ class PanelSequenceTransformer(nn.Module):
         
         self.d_model = d_model
         self.max_panels = max_panels
-        
-        # Positional encoding
-        self.pos_encoder = PositionalEncoding(d_model, max_panels, dropout)
+
+        # Normalize incoming unit-norm Stage 3 / EmbeddingGemma-2 embeddings before PE
+        self.input_norm = nn.LayerNorm(d_model)
+
+        # Positional encoding (scaled so PE never drowns out panel semantics)
+        self.pos_encoder = PositionalEncoding(d_model, max_panels, dropout, pe_scale=0.25)
         
         # Transformer encoder layers
         encoder_layer = nn.TransformerEncoderLayer(
@@ -138,9 +142,12 @@ class PanelSequenceTransformer(nn.Module):
             strip_embedding: (B, D) semantic strip embedding
         """
         B, N, D = panel_embeddings.shape
-        
+
+        # Normalize incoming embeddings so semantic scale matches Transformer & PE
+        normed = self.input_norm(panel_embeddings)
+
         # Add positional encoding unless disabled (e.g. shuffled reading-order task)
-        x = self.pos_encoder(panel_embeddings) if use_pos_encoding else panel_embeddings  # (B, N, D)
+        x = self.pos_encoder(normed) if use_pos_encoding else normed  # (B, N, D)
         
         # Create attention mask for transformer
         # Shape: (B, N) where True = masked (padding), False = not masked (valid)
@@ -188,13 +195,23 @@ class PanelPickingHead(nn.Module):
         
         self.num_candidates = num_candidates
         
-        # Score computation for panel-candidate compatibility
-        self.scorer = nn.Sequential(
-            nn.Linear(d_model * 2, d_model),
+        # Residual normalized projections + learnable-temperature cosine similarity
+        # (avoids scale mismatch & additive-MLP blindness on unit-norm candidates)
+        self.ctx_norm = nn.LayerNorm(d_model)
+        self.ctx_proj = nn.Sequential(
+            nn.Linear(d_model, d_model),
             nn.GELU(),
             nn.Dropout(0.1),
-            nn.Linear(d_model, 1)
+            nn.Linear(d_model, d_model),
         )
+        self.cand_norm = nn.LayerNorm(d_model)
+        self.cand_proj = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.GELU(),
+            nn.Dropout(0.1),
+            nn.Linear(d_model, d_model),
+        )
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(10.0)))
     
     def forward(self, 
                 context_embedding: torch.Tensor,
@@ -207,17 +224,14 @@ class PanelPickingHead(nn.Module):
         Returns:
             scores: (B, K) compatibility scores for each candidate
         """
-        B, K, D = candidate_embeddings.shape
-        
-        # Expand context to match candidates
-        context_expanded = context_embedding.unsqueeze(1).expand(B, K, D)  # (B, K, D)
-        
-        # Concatenate context and candidates
-        combined = torch.cat([context_expanded, candidate_embeddings], dim=-1)  # (B, K, 2D)
-        
-        # Score each candidate
-        scores = self.scorer(combined).squeeze(-1)  # (B, K)
-        
+        ctx_h = self.ctx_norm(context_embedding)
+        ctx_n = F.normalize(ctx_h + self.ctx_proj(ctx_h), p=2, dim=-1)          # (B, D)
+
+        cand_h = self.cand_norm(candidate_embeddings)
+        cand_n = F.normalize(cand_h + self.cand_proj(cand_h), p=2, dim=-1)      # (B, K, D)
+
+        scale = self.logit_scale.exp().clamp(1.0, 50.0)
+        scores = torch.einsum("bd,bkd->bk", ctx_n, cand_n) * scale              # (B, K)
         return scores
 
 
@@ -274,15 +288,22 @@ class ClosureHead(nn.Module):
         
         self.closure_type = closure_type
         
-        # Closure prediction network
-        self.closure_net = nn.Sequential(
-            nn.Linear(d_model * 2, d_model),
+        # Residual normalized projections + learnable-temperature cosine similarity
+        self.ctx_norm = nn.LayerNorm(d_model)
+        self.ctx_proj = nn.Sequential(
+            nn.Linear(d_model, d_model),
             nn.GELU(),
             nn.Dropout(0.1),
             nn.Linear(d_model, d_model),
-            nn.GELU(),
-            nn.Linear(d_model, 1)
         )
+        self.cand_norm = nn.LayerNorm(d_model)
+        self.cand_proj = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.GELU(),
+            nn.Dropout(0.1),
+            nn.Linear(d_model, d_model),
+        )
+        self.logit_scale = nn.Parameter(torch.tensor(math.log(10.0)))
     
     def forward(self,
                 preceding_panels: torch.Tensor,
@@ -295,11 +316,15 @@ class ClosureHead(nn.Module):
         Returns:
             scores: (B, K) closure plausibility scores
         """
-        B, K, D = candidates.shape
-        context = preceding_panels[:, -1, :]                        # (B, D)
-        context_exp = context.unsqueeze(1).expand(B, K, D)          # (B, K, D)
-        combined = torch.cat([context_exp, candidates], dim=-1)     # (B, K, 2D)
-        scores = self.closure_net(combined).squeeze(-1)             # (B, K)
+        context = preceding_panels[:, -1, :]                                    # (B, D)
+        ctx_h = self.ctx_norm(context)
+        ctx_n = F.normalize(ctx_h + self.ctx_proj(ctx_h), p=2, dim=-1)          # (B, D)
+
+        cand_h = self.cand_norm(candidates)
+        cand_n = F.normalize(cand_h + self.cand_proj(cand_h), p=2, dim=-1)      # (B, K, D)
+
+        scale = self.logit_scale.exp().clamp(1.0, 50.0)
+        scores = torch.einsum("bd,bkd->bk", ctx_n, cand_n) * scale              # (B, K)
         return scores
 
 
