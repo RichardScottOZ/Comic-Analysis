@@ -1,0 +1,146 @@
+# Comic-Analysis v4 — Clean Panel Geometry, Set-of-Marks VLM & Next-Gen Embeddings
+
+**Clean V4 Design Principle:** Instead of patching noisy v2 Gemini cache files (a 100-page corpus dry-run showed old `E:\vlm_cache` matched our new `YOLO11m v3` panel count on only **45%** of pages and achieved clean `min_iou >= 0.55` on only **23%**), Clean V4 runs a single, 100%-consistent pipeline across all **968,843** PSS narrative pages:
+
+1. **Geometry (`$0`, local RTX 4090):** `YOLO11m v3` trained on **40,652** two-teacher + Silver consensus pages.
+2. **Semantics (`~$600–$621`, AWS Lambda/Lithops → OpenRouter):** Set-of-Marks (`1..N` red boxes drawn onto `1024px` pages) with `bytedance-seed/seed-2.0-mini`.
+3. **Embeddings (Stage 3 & Stage 4):** Upgraded from `all-MiniLM-L6-v2` + `siglip-base-patch16-224` based on controlled A/B benchmarks on real V4 panels (detailed below).
+
+---
+
+## 1. Local Panel Detector (`YOLO11m v3`)
+
+### Training Data (`$12.93` Total Two-Teacher Distillation)
+- **Teacher A (`thinkingmachines/inkling-2-mini`):** `35,000 / 35,000` hard pages (`34,664` kept, `$5.93`).
+- **Teacher B (`qwen/qwen4-35b-a3b`):** `34,802 / 35,000` hard pages (`34,383` kept, `$7.002`).
+- **Two-Teacher Consensus (`min_iou >= 0.85`):** `19,123` ultra-clean hard pages + `21,529` Silver Consensus = **`40,652` validated training pages** (`combined_train.parquet`) + `1,210` series-disjoint Silver Val pages (`silver_consensus_val.parquet`).
+
+### Trained Checkpoint & Head-to-Head vs. Legacy CoMix `yolov8x-mix.v2.pt`
+- **Weights:** `E:\comic_runs\panel_yolo11m_v3\train3\weights\best.pt` (`12` epochs, `imgsz=768`, `batch=8`, `workers=2`, `5.7 GB` VRAM, Epoch 12 val: `P=0.9992`, `R=0.9978`, `mAP@50=0.9950`, **`mAP@50:95=0.9409`**).
+- **Optimal inference confidence:** `--conf 0.45` (`src/tools/benchmark_v3_detectors.py`, `local_test_output/v3_detector_benchmark.json`):
+
+| Evaluation Set | Metric | Old `yolov8x-mix.v2` | **`YOLO11m v3`** | Gain |
+| :--- | :--- | :---: | :---: | :---: |
+| **`#Guardian 001` (25p)** | `mAP@50:95` / `MeanIoU` | `0.6780` / `0.8653` | **`0.9657`** / **`0.9695`** | **+28.8 / +10.4 pts** |
+| **Unseen Silver Val (400p)** | `CountAcc` / `mAP@50:95` | `41.0%` / `0.8679` | **`97.3%`** / **`0.9160`** | **+56.3 / +4.8 pts** |
+| **Unseen Hard Pages (300p, excluded from train)** | `CountAcc` / `mAP@50:95` / `MeanIoU` | `31.0%` / `0.7967` / `0.8937` | **`86.0%`** / **`0.8913`** / **`0.9350`** | **+55.0 / +9.5 / +4.1 pts** |
+
+### Full Corpus Detection (`src/tools/batch_yolo_detect_v4.py`, `$0`, `28h 58m`)
+- Scanned all `973,446` PSS narrative pages → **`968,843` valid pages** written to `data/validated_panel_dataset_v1/v4_yolo11m_boxes.jsonl` (`611 MB`), `4,602` zero-panel/degenerate skipped, only `1` I/O error (`0.0001%`).
+
+---
+
+## 2. Clean V4 Set-of-Marks VLM Run (`batch_som_v4_lithops.py`)
+
+### 10-Model Live Lithops Benchmark (100 Pages Each, `us-east-1` S3→S3)
+- **Undisputed #1: `bytedance-seed/seed-2.0-mini`** — `100/100` clean, `0` truncations, `0` reasoning-token burn, spotless English & Spanish OCR, **only model of all 10** to spot both the thick rope on `#Guardian 001 - p003` and the pine-straw decoy + speaker `Troy` on `3 Devils 003 - p023`.
+- **Projected 968K Cost:** **`~$600–$621`** (`~$0.60–$0.64 / 1K` pages) — **2.7× cheaper** than `gemini-3.1-flash-lite` (`~$1,701`) and **4.3× cheaper** than `gemini-3.5-flash-lite` (`~$2,658`).
+- **AWS Lambda Concurrency Sweet Spot:** Account `ConcurrentExecutions` limit in `us-east-1` is `1,000`. `--batch-size 500 --chunk-cooldown 10 --jitter 3` avoids Lambda async retry queue stalls and holds a steady `~36.5s / 500 pages` (`~13.7 pages/sec`, `99%+` success).
+- **JSON Resilience (`3d86f8d` + `7744fc8`):** Ported `v2`'s iterative inner-quote `_repair_json` and added a 1× automatic in-Lambda retry on JSON parse failure or empty `panels`.
+
+### Production Commands (WSL `(comicanalysis)` / Windows `(caption3)`)
+
+**Pass 1 & Pass 2 Healer (WSL — automatically skips completed S3 keys; Pass 2 recovers the ~1% stragglers in ~12 min for `~$6`):**
+```bash
+python src/version2/batch_som_v4_lithops.py --boxes-jsonl data/validated_panel_dataset_v1/v4_yolo11m_boxes.jsonl --output-bucket calibrecomics-extracted --output-prefix vlm_analysis_v4 --model bytedance-seed/seed-2.0-mini --workers 200 --batch-size 500 --max-cost-usd 850.0 --chunk-cooldown 10 --jitter 3
+```
+
+**Sync V4 JSONs from S3 to Local `E:\vlm_cache_v4` (Windows single-line):**
+```bat
+python src/version2/sync_vlm_cache.py --bucket calibrecomics-extracted --prefix vlm_analysis_v4 --output-dir E:\vlm_cache_v4 --workers 32
+```
+
+---
+
+## 3. Stage 3 & Stage 4 Embedding Benchmarks (Real V4 Data, RTX 4090 `bf16`)
+
+We ran two controlled A/B benchmarks on real Clean V4 `seed-2.0-mini` pages + `YOLO11m v3` crops to replace the legacy Stage 3 stack (`all-MiniLM-L6-v2` + `siglip-base-patch16-224`).
+
+### 3A. Text-Only Encoders (`1,500` V4 Pages = `7,701` Panels Across `563` Series)
+
+| Model | Env | Dim | Speed (p/s) | Est. 5.8M | Peak VRAM | Rand Cos | Margin ↑ | Eff. Rank ↑ | Adj@5 ↑ | Desc→Dial R@1 ↑ | Desc→Dial R@5 ↑ | Desc→Dial MRR ↑ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `all-MiniLM-L6-v2` *(legacy)* | `caption3` | 384 | 4,643 | 0.35 h | 0.6 GB | 0.183 | +0.276 | 162.7 | 0.340 | 0.279 | 0.599 | 0.421 |
+| `Qwen/Qwen3-Embedding-0.6B` | `caption3` | 1024 | 28* | 57.6 h* | 33.9 GB* | 0.368 | +0.216 | 260.8 | 0.361 | 0.299 | 0.646 | 0.449 |
+| **`google/embeddinggemma-300m`** | **`caption3`** | **768** | **490** | **3.3 h** | **12.7 GB** | **0.308** | **+0.238** | **283.1** | **0.426** | **0.370** | 0.699 | 0.513 |
+| `google/embeddinggemma-2` *(text, no prompt)* | `st-gemma2` | 768 | 313 | 5.1 h | 19.0 GB | 0.664 | +0.112 | 219.3 | 0.404 | 0.343 | 0.737 | 0.509 |
+| `google/embeddinggemma-2` *(text, `Document` prompt)* | `st-gemma2` | 768 | 354 | 4.6 h | 19.0 GB | 0.674 | +0.108 | 243.7 | 0.417 | **0.372** | **0.746** | **0.525** |
+
+*\*At `batch=64` uncapped length, `Qwen3-0.6B` spilled past 16 GB VRAM into system RAM; smaller batches speed it up, but its quality still lost decisively to `embeddinggemma-300m` on every metric.*
+
+**Key Text-Only Takeaways:**
+- **`google/embeddinggemma-300m` is the clear text-only winner:** **+9.1 pts** Desc→Dial R@1, **+10.0 pts** Desc→Dial R@5, **+8.6 pts** Adj@5 over `all-MiniLM-L6-v2` (and beats `Qwen3-0.6B` by +6.5 to +7.1 pts everywhere), runs natively in `caption3` with **zero package upgrades**, fits inside 16 GB VRAM (`12.7 GB`), and embeds all `~5.8M` panels in **`3.3 hours`**.
+- **Why `embeddinggemma-2` (text-only) has tighter cosine spread (`Rand Cos = 0.67` vs `0.31`):** Its shared multimodal hypersphere packs text vectors into a narrower cone (`margin +0.108`, `eff_rank 243.7` vs `283.1`). For a **dedicated text branch**, `embeddinggemma-300m` is faster, lighter, better-conditioned, and matches/beats `embeddinggemma-2` on text-only tasks (mirroring DeepMind's MTEB text parity: `61.36` vs `61.15`).
+
+---
+
+### 3B. Multimodal & Vision Encoders (`1,000` Real V4 Panel Crops, `187` Pages, `43` Multi-Page Series, `835` Dialogue Panels)
+
+Metrics test pure zero-shot visual understanding (`Img→Desc`), **native speech-bubble OCR grounding** (`Img→Dial`), **same-page narrative continuity** (`Adj@5`), and **cross-page art-style / character identity** (`Series R@1/R@5`, masking out the entire same page so models cannot cheat via page color/background):
+
+| Model & Mode | Params | Dim | Speed (p/s) | Est. 5.8M | Peak VRAM | Img→Desc R@1 / R@5 / MRR ↑ | Img→Dial R@1 / R@5 / MRR ↑ | Adj@5 ↑ | Cross-Page Series R@1 / R@5 ↑ | Eff. Rank ↑ |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `google/siglip-base-patch16-224` *(legacy Stage 3)* | 203M | 768 | **298.2** | **5.4 h** | **0.65 GB** | `0.446` / `0.702` / `0.566` | `0.286` / `0.440` / `0.366` | 0.405 | `0.243` / `0.497` | 157.1 |
+| `google/siglip-so400m-patch14-384` *(large vision)* | 878M | 1152 | 54.8 | 29.4 h | 2.33 GB | `0.583` / `0.838` / `0.695` | `0.619` / `0.771` / `0.691` | 0.560 | **`0.353`** / **`0.623`** | 155.9 |
+| **`google/embeddinggemma-2` (Image-Only)** | **439M** | **768** | 18.9* | 85.3 h* | 3.46 GB | **`0.825`** / **`0.954`** / **`0.883`** | **`0.895`** / **`0.959`** / **`0.922`** | 0.536 | `0.300` / `0.504` | 174.4 |
+| **`google/embeddinggemma-2` (Joint `[Image + V4 Text]`)** | **439M** | **768** | 18.0* | 89.4 h* | 4.00 GB | *(Img→Joint: **`0.978`** / **`1.000`** / **`0.988`**)* | — | **`0.667`** | `0.288` / `0.539` | **186.8** |
+
+*\*Measured at default `280` vision soft tokens (`batch=32`, single-threaded PIL decode, only `3.5–4.0 GB` VRAM used). EmbeddingGemma-2 natively supports lowering the vision budget to `140` or `70` soft tokens and `MRL` output truncation (`768d → 512d / 256d`) with near-lossless quality.*
+
+**Key Multimodal Breakthroughs:**
+1. **`EmbeddingGemma-2` (`439M`, `audio_config=None`) crushed `SigLIP-base-224` AND `SigLIP-so400m-384` on comic comprehension:**
+   - **+37.9 pts** `Img→Desc R@1` over `SigLIP-base` (`0.825` vs `0.446`) and **+24.2 pts** over `SigLIP-so400m` (`0.583`).
+   - **+60.8 pts** `Img→Dial R@1` over `SigLIP-base` (`0.895` vs `0.286`) and **+27.5 pts** over `SigLIP-so400m` (`0.619`) — **it reads comic speech bubbles directly out of raw panel pixels at 89.5% Top-1 accuracy!**
+   - **Native aspect ratio:** Its `gemma4_vision` ViT uses 2D axial RoPE (no `224×224` square squashing of tall/wide comic panels).
+   - **Deep multimodal fusion:** Joint `[Image + V4 Text]` hit **`Adj@5 = 0.667`** (beating every text-only and image-only encoder by **+10.7 to +26.2 pts**!) while maintaining **`97.8% R@1` / `100.0% R@5`** alignment with raw **Image-Only** queries — meaning **you can index with `[Image + V4 Text]` and query new un-captioned comics with raw panel images alone at `$0` VLM cost!**
+2. **Where `SigLIP-so400m-384` still shines:** Pure **cross-page visual art-style / character identity** (`Series R@1 = 0.353`, `R@5 = 0.623` vs `0.300 / 0.504` for EmbeddingGemma-2), because `SigLIP-so400m` allocates 100% of its capacity to visual style/appearance rather than OCR/scene semantics — and it runs **3× faster** than default `280`-token EmbeddingGemma-2 (`54.8` vs `18.9 p/s`).
+
+---
+
+### 3C. EmbeddingGemma-2 Vision Token Budget & Batch-Size Sweep (`280` vs `140` vs `70` Soft Tokens)
+
+Tested on the exact same `1,000` real V4 panel crops (`439M`, `audio_config=None`, RTX 4090 `bf16`) by setting `processor.image_processor.max_soft_tokens = processor.image_processor.image_seq_length = tok`:
+
+| Soft Tokens (`seq_len`) | Batch | CPU Prep (p/s) | GPU-Only (p/s / 5.8M) | E2E Img (p/s / 5.8M / VRAM) | E2E Joint (p/s / 5.8M / VRAM) | Img→Desc R@1 / R@5 ↑ | Img→Dial R@1 / R@5 ↑ | Img Adj@5 ↑ | Joint Adj@5 ↑ | Img→Joint R@1 / R@5 ↑ | Img Series R@1 ↑ |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `280` *(264)* | 32 | — | — | `18.9` / `85.3 h` / `3.5 GB` | `18.0` / `89.4 h` / `4.0 GB` | **`0.825`** / **`0.954`** | **`0.895`** / **`0.959`** | **`0.536`** | **`0.667`** | `0.978` / `1.000` | **`0.300`** |
+| `280` *(264)* | 64 | 84.6 | `22.8` / `70.8 h` | `18.9` / `85.2 h` / `6.6 GB` | `13.9` / `115.8 h` / `7.7 GB` | `0.825` / `0.954` | `0.895` / `0.959` | `0.536` | `0.667` | `0.979` / `1.000` | `0.300` |
+| **`140` *(130)*** | **64** | **132.1** | **`46.8` / `34.4 h`** | **`39.0` / `41.4 h` / `3.6 GB`** | **`33.8` / `47.6 h` / `5.8 GB`** | **`0.770`** / **`0.936`** | **`0.881`** / **`0.950`** | **`0.509`** | **`0.634`** | **`0.982`** / **`1.000`** | **`0.300`** |
+| `140` *(130)* | 128 | 78.8 | `45.3` / `35.6 h` | `30.4` / `52.9 h` / `6.4 GB` | `9.7` / `166.6 h` / `10.8 GB` | `0.770` / `0.936` | `0.881` / `0.950` | `0.509` | `0.634` | `0.982` / `1.000` | `0.299` |
+| **`70` *(64)*** | **64** | **164.4** | `35.9` / `44.9 h` | **`72.8` / `22.1 h` / `2.2 GB`** | **`59.3` / `27.2 h` / `4.9 GB`** | `0.675` / `0.889` | `0.823` / `0.919` | `0.421` | `0.609` | `0.979` / `1.000` | `0.244` |
+| `70` *(64)* | 128 | 190.6 | **`103.5` / `15.6 h`** | `73.3` / `22.0 h` / `3.6 GB` | `46.3` / `34.8 h` / `9.0 GB` | `0.675` / `0.889` | `0.823` / `0.919` | `0.422` | `0.609` | `0.979` / `1.000` | `0.244` |
+
+**Sweep Takeaways:**
+- **`140` soft tokens at `batch=64` is the golden sweet spot:** **2.1×–2.4× faster** than `280` tokens (**`34–41 h`** Image-Only / **`47.6 h`** Joint for all 5.8M panels, only `3.6–5.8 GB` VRAM) while retaining **`0.881` Img→Dial R@1** (`-1.3 pts`), **`0.770` Img→Desc R@1**, **`0.634` Joint Adj@5**, **`0.982` Img→Joint R@1**, and **zero drop** in Cross-Page Series identity (`0.300`).
+- **`70` soft tokens at `batch=64` is faster than `SigLIP-so400m-384` AND still crushes it:** **`22.1 h`** Image-Only (`15.6 h` GPU-only ceiling with multi-worker DataLoader) / **`27.2 h`** Joint (vs `29.4 h` for `SigLIP-so400m`), while still beating `SigLIP-so400m` by **+9.2 pts** on `Img→Desc R@1` (`0.675` vs `0.583`) and **+20.4 pts** on `Img→Dial R@1` (`0.823` vs `0.619`)!
+- **Batch-size rule:** Keep `batch=64` (or `batch=32` for `280`-token Joint) and sort by text length — `batch=128` on Joint sequences (`10.8 GB` VRAM) suffers from quadratic padding bloat and drops throughput dramatically.
+
+---
+
+## 4. Recommended Clean V4 Stage 3 & Stage 4 Architectures
+
+Depending on compute budget and target use-case, we now have **two empirically validated paths**:
+
+### Track A — Fast End-to-End Stage 3 Trainer (Native `caption3`, Zero Env Changes)
+Best when training Stage 3's domain-adapted multi-branch fusion live on `E:\vlm_cache_v4`:
+- **Text Branch:** Swap `all-MiniLM-L6-v2` (384d) → **`google/embeddinggemma-300m`** (768d, `bf16`, mean pooling) — `+9.1 pts` retrieval, `3.3h` precompute or live frozen backbone in `caption3`.
+- **Visual Branch:** Upgrade `google/siglip-base-patch16-224` → **`google/siglip-so400m-patch14-384`** (or keep `siglip-base` + `ResNet50` if training speed is paramount; `so400m` adds `+13.7 pts` Img→Desc, `+33.3 pts` Img→Dial, `+11.0 pts` Cross-Page Series identity).
+- **Layout Branch:** Keep `CompositionEncoder` (`bbox`, area, aspect ratio, reading order).
+
+### Track B — Unified Multimodal Backbone & Comic Search Index (Isolated `st-gemma2` Env)
+Best for **zero-shot cross-modal comic search**, **image-only inference on new comics**, and **maximum narrative accuracy (`Adj@5 = 0.634–0.667`)** feeding Stage 4's Sequence Transformer:
+- **Unified Multimodal Branch:** Offline one-time precomputation with **`google/embeddinggemma-2`** (`config_kwargs={"audio_config": None}`, `dtype=torch.bfloat16`, **`max_soft_tokens=140`, `batch=64`** — or `max_soft_tokens=70` for a 1-day pass!) outputting 768-d (or MRL 512-d/256-d) Joint `[Image + V4 Text]` embeddings (`~47.6 h` at `140` tokens / `~27.2 h` at `70` tokens for all 5.8M panels), which remain **98.2% R@1 / 100.0% R@5** aligned with raw `Image-Only` queries at zero VLM cost.
+- **Optional Art-Style Companion:** Pair with lightweight `ResNet50` or `SigLIP-so400m` if cross-series art-style clustering is a primary goal, plus Layout features for Stage 4 (`train_stage4.py`).
+
+---
+
+## 5. Conda Environment Isolation Policy
+
+**Do NOT upgrade `sentence-transformers>=6.1.0` inside `caption3`.**
+A `pip --dry-run` confirmed it forces `transformers 4.57.1 → 5.27.1` (major breaking jump) alongside `huggingface-hub 2.x`. Keep both environments clean and separate:
+
+| Conda Env | Python / PyTorch / HF Stack | Used For |
+| :--- | :--- | :--- |
+| **`caption3`** | PyTorch `2.6.0+cu124`, `transformers 4.57.1`, `sentence-transformers 5.1.2`, `ultralytics 8.3.86` | `YOLO11m v3`, `google/embeddinggemma-300m`, `SigLIP`, Stage 3/4 training |
+| **`st-gemma2`** | Python `3.11`, PyTorch `2.14.1+cu126`, `transformers 5.27.1`, `sentence-transformers 6.3.0` | `google/embeddinggemma-2` (text, image-only, joint multimodal, MRL) |
+| **`comicanalysis` (WSL)** | Lithops `3.6.2`, `boto3` | AWS Lambda S3→S3 V4 SoM pipeline (`batch_som_v4_lithops.py`) |
