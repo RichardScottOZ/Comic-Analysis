@@ -47,7 +47,7 @@ python src/version2/batch_som_v4_lithops.py --boxes-jsonl data/validated_panel_d
 
 **Sync V4 JSONs from S3 to Local `E:\vlm_cache_v4` (Windows single-line):**
 ```bat
-python src/version2/sync_vlm_cache.py --bucket calibrecomics-extracted --prefix vlm_analysis_v4 --output-dir E:\vlm_cache_v4 --workers 32
+python src/version2/sync_vlm_cache.py --boxes-jsonl data/validated_panel_dataset_v1/v4_yolo11m_boxes.jsonl --bucket calibrecomics-extracted --prefix vlm_analysis_v4 --cache-dir E:/vlm_cache_v4 --workers 64
 ```
 
 ---
@@ -153,7 +153,7 @@ python src/version2/batch_som_v4_lithops.py --boxes-jsonl data/validated_panel_d
 
 ### Step 2 — Sync Clean V4 JSONs to `E:\vlm_cache_v4` (~15–20 min, `$0`, Windows `(caption3)`)
 ```bat
-python src/version2/sync_vlm_cache.py --bucket calibrecomics-extracted --prefix vlm_analysis_v4 --output-dir E:\vlm_cache_v4 --workers 32
+python src/version2/sync_vlm_cache.py --boxes-jsonl data/validated_panel_dataset_v1/v4_yolo11m_boxes.jsonl --bucket calibrecomics-extracted --prefix vlm_analysis_v4 --cache-dir E:/vlm_cache_v4 --workers 64
 ```
 *(Verify final local JSON count, panel coverage, and remaining error rate before embedding.)*
 
