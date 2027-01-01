@@ -42,18 +42,22 @@ From the official [ByteDance-Seed/Seed2.0 Grounding Cookbook](https://github.com
 
 ## 3. Four-Step V5 Execution Plan
 
-### Step 0 — `$0.006` Mini-Pilot Completed (Jan 1, 2027) + 50-Page Full Pilot
-A 9-call, **`$0.00607`** CPU-only mini-pilot on 6 diverse pages (`Spawn #207`, `Uncanny X-Men #208` 1986, `Guardians p099`, `One-Star Squadron #3`, `#Guardian 001 p002 → p003`) already validated all 3 native modes (saved locally in `local_test_output/v5_seed2_pilot/`):
-- **Native `<bbox>x1 y1 x2 y2</bbox>` 3-class detection (`$0.00072–$0.00095/p`):** Pixel-snapped `15/15` speech balloons + `6` characters on dark rainy *Spawn #207*, and `11/11` balloons + `8` characters (including silhouettes!) on 1986 *Uncanny X-Men #208*. **Important lesson:** `reasoning_effort="low"` can hit `max_tokens=2048` on dense pages — always use `max_tokens=4096` (or benchmark `reasoning_effort="none"` on 50 pages next).
-- **Native `<text>...</text><bbox>...</bbox>` grounded OCR (`$0.00048/p`):** Tightly localized all 10 speech bubbles + giant SFX (`ZZZZRRRRKKKK`, `HMMMM`) on *Guardians p099*. *(Parse both `<text>...</text><bbox>` and raw `<bbox>` line formats in Step 1.)*
-- **Cross-page Visual-Prompt Exemplar Re-ID (`$0.00038/p`, `3.3s`):** Given a single woman crop from `#Guardian 001 p002`, Seed 2.0 Mini boxed **both** her back-view walking panel and rope-pulling panel on `p003` with near-ground-truth precision, and localized all 4 views (including profile and back view) of the blonde manager on `One-Star Squadron p006`.
-- **Next mini-check before Step 1:** Expand to 50 diverse pages (`~$0.04`) with `max_tokens=4096` vs `reasoning_effort="none"`, and measure IoU overlap against existing CoMix Faster R-CNN detections on `E:\Comic_Analysis_Results_v2\stage3_json` to confirm whether CoMix R-CNN can serve as a `$0` Teacher B.
+### Step 0 — `$0.014` Two-Stage Mini-Pilots Completed (Jan 1, 2027)
+Two CPU-only mini-pilots validated every V5 teacher & grounding mode (all side-by-side renders saved locally in `local_test_output/v5_seed2_pilot/` and `local_test_output/v5_teacher_b_bakeoff/`):
 
-### Step 1 — Two-Teacher Sub-Panel Grounding Distillation (`~$20–$30`, 25K–30K Diverse Pages)
+1. **3-Teacher Sub-Panel Grounding Bake-Off (`$0.00768`, 4 diverse pages, `max_tokens=4096`, `reasoning_effort="low"`):**
+   - **Teacher A Winner — `qwen/qwen4-35b-a3b` (`$0.00040/p` → `$10.03 / 25K` pages, `4–6s/p`):** Undisputed #1 on **all three classes** (`character`, `face`, `speech_balloon`). Nailed `10/10` characters + `9/9` faces on *One-Star Squadron*, `15/15` balloons + Spawn's glowing eyes in pitch-black rain on *Spawn #207*, `4/4` faces + `13/13` balloons on 1986 *Uncanny X-Men*, and `9` faces on *Guardians* — **2.9× cheaper** and much better face recall than `seed-2.0-mini`.
+   - **Teacher B Winner — `bytedance-seed/seed-2.0-mini` (`$0.00115/p` → `$28.66 / 25K` pages):** Strong #2 (`0.805` mean Hungarian IoU with `qwen4-35b` on `character`, catches silhouette characters cleanly). *(Use resilient tag+JSON parser so formatting variations never drop a page.)*
+   - **Eliminated — `thinkingmachines/inkling-2-mini` (`$0.00037/p`):** Despite crushing outer panels in V3, its small interior `face`/`balloon` boxes visibly drift/shift (`speech_balloon` F1 only `0.11–0.13` vs `0.46–0.80` for Qwen4/Seed).
+2. **Native Grounded OCR & Cross-Page Exemplar Re-ID (`$0.00607`, `seed-2.0-mini`):**
+   - `<text>...</text><bbox>...</bbox>` (`$0.00048/p`): Tightly localized all 10 speech bubbles + giant SFX (`ZZZZRRRRKKKK`, `HMMMM`) on *Guardians p099*.
+   - **Visual-Prompt Exemplar Re-ID (`$0.00038/p`, `3.3s`):** Given 1 woman crop from `#Guardian 001 p002`, boxed **both** her back-view walking panel and rope-pulling panel on `p003` with near-ground-truth precision, plus all 4 views (incl. profile & back view) of the blonde manager on *One-Star Squadron p006*.
+
+### Step 1 — Two-Teacher Sub-Panel Grounding Distillation (`~$23–$39`, 15K–25K Diverse Pages)
 Following the exact V3/V4 distillation playbook that lifted panel `mAP@50:95` from `0.678 → 0.966`:
-- **Teacher A:** `bytedance-seed/seed-2.0-mini` using native `<bbox>x1 y1 x2 y2</bbox>` (`character`, `face`, `speech_balloon`) + `<text>` text spotting.
-- **Teacher B:** Second teacher (`thinkingmachines/inkling-2-mini` or `qwen/qwen4-35b-a3b`) + existing CoMix Faster R-CNN `character`/`face`/`text` predictions on `E:\Comic_Analysis_Results_v2\stage3_json` for free Tier-1 Silver Consensus!
-- **Consensus Filter:** Hungarian matching (`IoU >= 0.75` for characters/faces, `IoU >= 0.80` for balloons) → `~25K–35K` ultra-clean multi-class training pages + series-disjoint validation set.
+- **Teacher A:** **`qwen/qwen4-35b-a3b`** (`$0.00040/p` → `$6` for 15K / `$10` for 25K) using JSON `{"label": "character"|"face"|"speech_balloon", "bbox_2d": [x1, y1, x2, y2]}`.
+- **Teacher B:** **`bytedance-seed/seed-2.0-mini`** (`$0.00115/p` → `$17` for 15K / `$29` for 25K) using native `<bbox>x1 y1 x2 y2</bbox>`.
+- **Consensus Filter:** Per-class Hungarian matching (`IoU >= 0.70–0.75` for `character`/`face`, `IoU >= 0.75–0.80` for `speech_balloon`) → ultra-clean multi-class training set + series-disjoint validation set.
 
 ### Step 2 — Train Fast Local Multi-Class `YOLO11m-v5` & Scan Corpus (`$0`, RTX 4090)
 - Train one `YOLO11m` multi-class detector (`classes: [character, face, speech_balloon]`, `imgsz=768`, `rect=True`, `~12–15h` on RTX 4090).
