@@ -42,10 +42,12 @@ From the official [ByteDance-Seed/Seed2.0 Grounding Cookbook](https://github.com
 
 ## 3. Four-Step V5 Execution Plan
 
-### Step 0 — `$0.05` Validation Pilot (`#Guardian 001` + 50 Diverse Audit Pages)
-Before spending more than a nickel:
-- Test `seed-2.0-mini` native `<bbox>x1 y1 x2 y2</bbox>` and `<text>...</text><bbox>...</bbox>` on `#Guardian 001` (25p) + 25 diverse pages (1980s X-Men, Spawn, painted Millarworld, manga/indie).
-- Verify IoU against existing CoMix Faster R-CNN `character`/`face`/`text` boxes and inspect balloon-text ↔ V4 `speakers[].dialogue` fuzzy string match rate.
+### Step 0 — `$0.006` Mini-Pilot Completed (Jan 1, 2027) + 50-Page Full Pilot
+A 9-call, **`$0.00607`** CPU-only mini-pilot on 6 diverse pages (`Spawn #207`, `Uncanny X-Men #208` 1986, `Guardians p099`, `One-Star Squadron #3`, `#Guardian 001 p002 → p003`) already validated all 3 native modes (saved locally in `local_test_output/v5_seed2_pilot/`):
+- **Native `<bbox>x1 y1 x2 y2</bbox>` 3-class detection (`$0.00072–$0.00095/p`):** Pixel-snapped `15/15` speech balloons + `6` characters on dark rainy *Spawn #207*, and `11/11` balloons + `8` characters (including silhouettes!) on 1986 *Uncanny X-Men #208*. **Important lesson:** `reasoning_effort="low"` can hit `max_tokens=2048` on dense pages — always use `max_tokens=4096` (or benchmark `reasoning_effort="none"` on 50 pages next).
+- **Native `<text>...</text><bbox>...</bbox>` grounded OCR (`$0.00048/p`):** Tightly localized all 10 speech bubbles + giant SFX (`ZZZZRRRRKKKK`, `HMMMM`) on *Guardians p099*. *(Parse both `<text>...</text><bbox>` and raw `<bbox>` line formats in Step 1.)*
+- **Cross-page Visual-Prompt Exemplar Re-ID (`$0.00038/p`, `3.3s`):** Given a single woman crop from `#Guardian 001 p002`, Seed 2.0 Mini boxed **both** her back-view walking panel and rope-pulling panel on `p003` with near-ground-truth precision, and localized all 4 views (including profile and back view) of the blonde manager on `One-Star Squadron p006`.
+- **Next mini-check before Step 1:** Expand to 50 diverse pages (`~$0.04`) with `max_tokens=4096` vs `reasoning_effort="none"`, and measure IoU overlap against existing CoMix Faster R-CNN detections on `E:\Comic_Analysis_Results_v2\stage3_json` to confirm whether CoMix R-CNN can serve as a `$0` Teacher B.
 
 ### Step 1 — Two-Teacher Sub-Panel Grounding Distillation (`~$20–$30`, 25K–30K Diverse Pages)
 Following the exact V3/V4 distillation playbook that lifted panel `mAP@50:95` from `0.678 → 0.966`:

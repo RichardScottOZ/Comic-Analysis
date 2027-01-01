@@ -170,6 +170,8 @@ Run `src/version2/train_stage4.py` directly on `E:\v4_stage3_embeddings.zarr` wi
 ```bat
 set KMP_DUPLICATE_LIB_OK=TRUE && python src/version2/train_stage4.py --train_embeddings E:/v4_stage3_embeddings.zarr --train_metadata E:/v4_stage3_metadata.json --val_embeddings E:/v4_stage3_embeddings.zarr --val_metadata E:/v4_stage3_metadata.json --d_model 768 --batch_size 64 --epochs 20 --checkpoint_dir checkpoints/stage4_v4
 ```
+- **Architecture fix (`2902037`):** `PanelSequenceTransformer` now applies `input_norm` + scaled `pe_scale=0.25`, and `PanelPickingHead` / `ClosureHead` use residual L2-normalized cosine similarity (`-41.6%` Val Loss on 1,500-page dry run).
+- **Relevant Prior Art to Consider (Dec 2026):** **GutterNet** ([gutternet.github.io](https://gutternet.github.io/), Ioannis Siglidis, *"Cloze-Minded: Comics Beyond the Gutter"*) — unifies panel ordering and cloze/picking into a single **gutter-insertion** objective (predicting which gutter slot between adjacent panels a candidate belongs in, or rejecting distractors), matching/beating fine-tuned `Qwen2.5-VL-7B` on ComicsPAP with just `20M` params. Easy candidate for an additional Stage 4 head on top of `E:\v4_stage3_embeddings.zarr`.
 
 ### Step 5 — Launch V4 Multimodal Comic Search UI (`st-gemma2`, `$0`)
 Launch `src/version2/interface/search_server_v4.py` (or double-click `src/version2/interface/run_v4_search.bat`) on `http://127.0.0.1:5005` — streams the `~4.91M` panels into `~9 GB` float16 RAM and encodes Text, Image, and Multimodal queries directly with `google/embeddinggemma-2` (no extra model training required!):
