@@ -141,29 +141,30 @@ A `pip --dry-run` confirmed it forces `transformers 4.57.1 → 5.27.1` (major br
 
 ---
 
-## 6. Tomorrow's Execution Plan (Once Lithops Pass 1 Finishes)
+## 6. Execution Status & Remaining Steps
 
-*Status as of Dec 31 13:40: Pass 1 cruising past chunk 386 (`~220K+` of `968,843` pages complete; ETA ~4:00–5:00 AM Jan 1).*
+*Status as of Jan 1, 2027:*
+- **Pass 1 + Pass 2 + Pass 3 VLM (`seed-2.0-mini`) — DONE:** `967,909` unique pages (`$597` actual OpenRouter spend — dead-on projection!). 1,000-page uniform random audit: **`100.00%`** valid JSONs, **`100.00%`** exact `YOLO11m v3 == VLM` panel count match, **`99.92%`** description coverage, `mean = 5.08` panels/page (`~4.91M` total panels).
+- **Step 2 S3 → Local Sync (`E:\vlm_cache_v4`) — DONE:** `968,843 / 968,843` synced in `1h 29m` (`181 files/sec`, `Missing: 0`, `Errors: 0`, `7.7 GB` on disk).
+- **Step 3 Unified `EmbeddingGemma-2` Stage 3 Zarr — RUNNING:** Live at `31.3 panels/sec` (`~44–50 h` total, `NaN=0`, `median L2 norm = 1.0012`, `eff_rank = 207.4` verified read-only from `caption3`).
 
-### Step 1 — Pass 2 Healer (~12 min, `~$6`, WSL `(comicanalysis)`)
-Re-run the exact same command. It skips all completed S3 keys and automatically picks up commit `7744fc8` (1× in-Lambda retry on JSON parse / empty panels) to recover the ~1% stragglers:
+### Step 1 — Pass 1/2/3 Lithops VLM Command (Completed — WSL `(comicanalysis)`)
 ```bash
 python src/version2/batch_som_v4_lithops.py --boxes-jsonl data/validated_panel_dataset_v1/v4_yolo11m_boxes.jsonl --output-bucket calibrecomics-extracted --output-prefix vlm_analysis_v4 --model bytedance-seed/seed-2.0-mini --workers 200 --batch-size 500 --max-cost-usd 850.0 --chunk-cooldown 10 --jitter 3
 ```
 
-### Step 2 — Sync Clean V4 JSONs to `E:\vlm_cache_v4` (~15–20 min, `$0`, Windows `(caption3)`)
+### Step 2 — Sync Clean V4 JSONs to `E:\vlm_cache_v4` (Completed — Windows `(caption3)`)
 ```bat
 python src/version2/sync_vlm_cache.py --boxes-jsonl data/validated_panel_dataset_v1/v4_yolo11m_boxes.jsonl --bucket calibrecomics-extracted --prefix vlm_analysis_v4 --cache-dir E:/vlm_cache_v4 --workers 64
 ```
-*(Verify final local JSON count, panel coverage, and remaining error rate before embedding.)*
 
-### Step 3 — Precompute Unified `EmbeddingGemma-2` Stage 3 Zarr (`st-gemma2`, `$0`)
-Run `src/version2/precompute_stage3_gemma2_v4.py` (tested end-to-end on 1,500 real V4 pages = 7,717 panels, `0` errors, `--resume` verified):
+### Step 3 — Precompute Unified `EmbeddingGemma-2` Stage 3 Zarr (Running — Windows `(st-gemma2)`, `$0`)
+Run `src/version2/precompute_stage3_gemma2_v4.py` (`--max_text_chars 1536` keeps `100.0%` of the 1,000-page audit's `5,077` panels intact while blocking `10K+`-char outlier padding stalls):
 ```bat
-set KMP_DUPLICATE_LIB_OK=TRUE && python src/version2/precompute_stage3_gemma2_v4.py --boxes_jsonl data/validated_panel_dataset_v1/v4_yolo11m_boxes.jsonl --vlm_cache_dir E:/vlm_cache_v4 --output_zarr E:/v4_stage3_embeddings.zarr --output_metadata E:/v4_stage3_metadata.json --soft_tokens 140 --batch_size 64 --chunk_pages 128 --io_workers 4 --max_text_chars 1000 --resume --local_files_only
+set KMP_DUPLICATE_LIB_OK=TRUE && python src/version2/precompute_stage3_gemma2_v4.py --boxes_jsonl data/validated_panel_dataset_v1/v4_yolo11m_boxes.jsonl --vlm_cache_dir E:/vlm_cache_v4 --output_zarr E:/v4_stage3_embeddings.zarr --output_metadata E:/v4_stage3_metadata.json --soft_tokens 140 --batch_size 64 --chunk_pages 128 --io_workers 4 --max_text_chars 1536 --resume --local_files_only
 ```
-- **Outputs:** Resumable Zarr v2 `E:\v4_stage3_embeddings.zarr` (`panel_embeddings [N_pages, 16, 768]` in `float16`, `panel_masks [N_pages, 16]`, `panel_boxes [N_pages, 16, 4]`, `done_mask [N_pages]`) + `E:\v4_stage3_metadata.json`.
-- **Runtime:** ~`55–65 h` end-to-end (including USB HDD `E:\` JPEG reads) at `140` soft tokens, or ~`27–32 h` with `--soft_tokens 70`; fully resumable via `--resume`, `5.8 GB` VRAM.
+- **Outputs:** Resumable Zarr v2 `E:\v4_stage3_embeddings.zarr` (`panel_embeddings [967909, 16, 768]` in `float16`, `panel_masks [967909, 16]`, `panel_boxes [967909, 16, 4]`, `done_mask [967909]`) + `E:\v4_stage3_metadata.json`.
+- **Runtime:** ~`44–50 h` end-to-end (`~4.91M` panels at `31.3 p/s`, `5.8 GB` VRAM, fully resumable via `--resume`).
 
 ### Step 4 — Train Clean V4 Stage 4 Sequence Transformer (`caption3`, `$0`)
 Run `src/version2/train_stage4.py` directly on `E:\v4_stage3_embeddings.zarr` with book-level 95/5 split and `--d_model 768` (or `512` if using `--truncate_dim 512`), then export `E:\v4_stage4_embeddings.zarr`:

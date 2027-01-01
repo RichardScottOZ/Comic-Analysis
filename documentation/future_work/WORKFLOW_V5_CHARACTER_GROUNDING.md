@@ -57,7 +57,7 @@ Two CPU-only mini-pilots validated every V5 teacher & grounding mode (all side-b
 Following the exact V3/V4 distillation playbook that lifted panel `mAP@50:95` from `0.678 → 0.966`:
 - **Teacher A:** **`qwen/qwen4-35b-a3b`** (`$0.00040/p` → `$6` for 15K / `$10` for 25K) using JSON `{"label": "character"|"face"|"speech_balloon", "bbox_2d": [x1, y1, x2, y2]}`.
 - **Teacher B:** **`bytedance-seed/seed-2.0-mini`** (`$0.00115/p` → `$17` for 15K / `$29` for 25K) using native `<bbox>x1 y1 x2 y2</bbox>`.
-- **Consensus Filter:** Per-class Hungarian matching (`IoU >= 0.70–0.75` for `character`/`face`, `IoU >= 0.75–0.80` for `speech_balloon`) → ultra-clean multi-class training set + series-disjoint validation set.
+- **Consensus Filter (Recall-Aware):** Require strict per-class Hungarian `Qwen4 ∩ Seed2` agreement on **`character`** (`IoU >= 0.70`) and **`speech_balloon`** (`IoU >= 0.75`), and handle `seed-2.0-mini`'s lower face recall via either **(a) hierarchical consensus** (accept `qwen4` `face` boxes inside consensus `character` boxes) or **(b) strict page-level filtering** (keep only pages where both agree closely on all 3 classes) → ultra-clean multi-class training set + series-disjoint validation set.
 
 ### Step 2 — Train Fast Local Multi-Class `YOLO11m-v5` & Scan Corpus (`$0`, RTX 4090)
 - Train one `YOLO11m` multi-class detector (`classes: [character, face, speech_balloon]`, `imgsz=768`, `rect=True`, `~12–15h` on RTX 4090).
