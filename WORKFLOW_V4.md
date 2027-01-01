@@ -177,3 +177,9 @@ Launch `src/version2/interface/search_server_v4.py` (or double-click `src/versio
 set KMP_DUPLICATE_LIB_OK=TRUE && python src/version2/interface/search_server_v4.py --zarr E:/v4_stage3_embeddings.zarr --metadata E:/v4_stage3_metadata.json --vlm-cache E:/vlm_cache_v4 --soft-tokens 140 --port 5005
 ```
 - Optional S3 cleanup: delete temporary test prefixes (`s3://calibrecomics-extracted/lm_analysis_v4/` and `vlm_analysis_v4_*_test/`).
+
+---
+
+## 7. Next Research Phase (V5)
+
+Once Clean V4 Stage 3 + Stage 4 + V4 Search UI are live, see [documentation/future_work/WORKFLOW_V5_CHARACTER_GROUNDING.md](documentation/future_work/WORKFLOW_V5_CHARACTER_GROUNDING.md) for the `< $50` V5 plan (distilling local `character`/`face`/`speech_balloon` boxes via ByteDance Seed 2.0's native `<bbox>x1 y1 x2 y2</bbox>` & `<text>` grounding + sequence-aware Character Re-ID & Bubble-to-Speaker linking).
