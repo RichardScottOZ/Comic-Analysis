@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Comic-Analysis V4 Multimodal Search (EmbeddingGemma-2)</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background-color: #0d0e15; color: #e0e0e0; margin: 0; padding: 2rem; }
+        header { text-align: center; margin-bottom: 1.75rem; }
+        h1 { color: #00e5ff; margin-bottom: 0.4rem; text-shadow: 0 0 12px rgba(0, 229, 255, 0.25); }
+        .stats-bar { display: inline-flex; flex-wrap: wrap; gap: 0.6rem; justify-content: center; margin-top: 0.5rem; }
+        .badge { background: #161925; border: 1px solid #263159; color: #90caf9; font-size: 0.8rem; padding: 0.25rem 0.65rem; border-radius: 999px; }
+        #search-container { max-width: 760px; margin: 0 auto 2rem auto; padding: 1.5rem; background-color: #161925; border: 1px solid #232a45; border-radius: 8px; box-shadow: 0 4px 15px rgba(0,0,0,0.5); }
+        form { display: flex; flex-direction: column; gap: 1.25rem; }
+        .form-row { display: flex; flex-wrap: wrap; gap: 1.5rem; align-items: flex-start; }
+        .form-section { display: flex; flex-direction: column; gap: 0.6rem; flex: 1; min-width: 200px; }
+        .radio-group { display: flex; flex-direction: column; gap: 0.5rem; }
+        .radio-group label { display: flex; align-items: center; gap: 0.5rem; cursor: pointer; }
+        input[type="file"], input[type="text"], select { width: 100%; padding: 0.6rem; border: 1px solid #2c3558; background-color: #1f2336; border-radius: 4px; color: #e0e0e0; box-sizing: border-box; font-size: 0.95rem; }
+        button[type="submit"] { padding: 0.8rem; background-color: #00bcd4; color: #0d0e15; border: none; border-radius: 4px; font-size: 1rem; font-weight: bold; cursor: pointer; transition: all 0.2s; }
+        button[type="submit"]:hover { background-color: #00e5ff; box-shadow: 0 0 12px rgba(0, 229, 255, 0.45); }
+        #results-container { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 1.5rem; margin-top: 2rem; }
+        .result-item { background-color: #161925; border: 1px solid #232a45; border-radius: 6px; overflow: hidden; text-align: left; display: flex; flex-direction: column; transition: transform 0.2s, box-shadow 0.2s; }
+        .result-item:hover { transform: translateY(-3px); box-shadow: 0 5px 15px rgba(0, 229, 255, 0.15); border-color: #00bcd4; }
+        .image-wrap { width: 100%; background: #090b10; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+        .result-item img { width: 100%; height: auto; display: block; background: #090b10; }
+        .page-result .image-wrap { min-height: 240px; max-height: 360px; }
+        .page-result img { max-height: 360px; object-fit: contain; }
+        .panel-result .image-wrap { height: 260px; padding: 8px; box-sizing: border-box; }
+        .panel-result img { width: 100%; height: 100%; object-fit: contain; }
+        .result-item .content { padding: 0.85rem; display: flex; flex-direction: column; flex: 1; }
+        .result-item p { margin: 0.3rem 0; font-size: 0.85rem; color: #a0a5c0; word-wrap: break-word; }
+        .score { color: #00e5ff; font-weight: 600; font-size: 0.9rem; }
+        .panel-caption { color: #fff; font-weight: 600; font-size: 0.92rem; margin-top: 0.4rem; }
+        .summary, .preview, .panel-text, .panel-dialogue, .panel-description { color: #d4d4d4; font-size: 0.82rem; line-height: 1.38; }
+        .panel-dialogue ul { margin: 0.3rem 0 0 1rem; padding: 0; }
+        .panel-dialogue li { margin: 0.2rem 0; color: #c5e1a5; }
+        #loader, #error-message { text-align: center; margin-top: 2rem; font-size: 1.1rem; }
+        #error-message { color: #ff6e6e; }
+        .hidden { display: none; }
+        .btn-row { display: flex; gap: 0.5rem; margin-top: auto; padding-top: 0.75rem; }
+        .find-similar-btn {
+            flex: 1;
+            padding: 0.45rem;
+            font-size: 0.8rem;
+            background-color: #1f2336;
+            color: #00e5ff;
+            border: 1px solid #00bcd4;
+            border-radius: 4px;
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .find-similar-btn:hover { background-color: #00bcd4; color: #0d0e15; }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>Comic-Analysis V4 Multimodal Search</h1>
+        <p style="margin:0.2rem 0;color:#a0a5c0;">Unified <strong>EmbeddingGemma-2</strong> Vision + Text search over Clean V4 panels &amp; pages.</p>
+        <div class="stats-bar">
+            <span class="badge">{{ "{:,}".format(info.num_pages) }} Pages</span>
+            <span class="badge">{{ "{:,}".format(info.num_panels) }} Panels</span>
+            <span class="badge">{{ info.dim }}d · {{ info.soft_tokens }} vision tokens</span>
+            <span class="badge">{{ info.model_id }}</span>
+        </div>
+    </header>
+
+    <div id="search-container">
+        <form id="search-form">
+            <div class="form-row">
+                <div class="form-section">
+                    <label><strong>1. Query Type:</strong></label>
+                    <div class="radio-group">
+                        <label><input type="radio" name="query_type" value="text" checked> Text Search</label>
+                        <label><input type="radio" name="query_type" value="image"> Image Search</label>
+                        <label><input type="radio" name="query_type" value="multimodal"> Multimodal (Image + Text)</label>
+                    </div>
+                </div>
+
+                <div class="form-section">
+                    <label><strong>2. Search Level:</strong></label>
+                    <div class="radio-group">
+                        <label><input type="radio" name="search_mode" value="panel" checked> Panels (Individual crops)</label>
+                        <label><input type="radio" name="search_mode" value="page"> Pages (Mean-pooled)</label>
+                    </div>
+                </div>
+
+                <div class="form-section" style="max-width: 140px;">
+                    <label for="top-k"><strong>3. Results:</strong></label>
+                    <select id="top-k" name="top_k">
+                        <option value="12" selected>Top 12</option>
+                        <option value="24">Top 24</option>
+                        <option value="48">Top 48</option>
+                    </select>
+                </div>
+            </div>
+
+            <div id="text-search-section" class="form-section">
+                <label for="text-query">Enter scene, character, action, or dialogue query:</label>
+                <input type="text" id="text-query" name="text_query" placeholder="e.g., woman pulling a thick rope near a ruined desert church">
+            </div>
+
+            <div id="image-search-section" class="form-section hidden">
+                <label for="image-query">Upload a panel or page image:</label>
+                <input type="file" id="image-query" name="image_query" accept="image/*">
+            </div>
+
+            <div id="multimodal-search-section" class="form-section hidden">
+                <label for="multimodal-image-query">Upload reference image:</label>
+                <input type="file" id="multimodal-image-query" name="image_query" accept="image/*">
+                <label for="multimodal-text-query">Add text guidance / dialogue / mood:</label>
+                <input type="text" id="multimodal-text-query" name="text_query" placeholder="e.g., similar composition at night in the rain">
+            </div>
+
+            <button type="submit">Search V4 Index</button>
+        </form>
+    </div>
+
+    <div id="loader" class="hidden">Encoding query with EmbeddingGemma-2 &amp; searching index...</div>
+    <div id="error-message" class="hidden"></div>
+    <div id="results-container"></div>
+
+    <script>
+        const form = document.getElementById('search-form');
+        const loader = document.getElementById('loader');
+        const errorMessage = document.getElementById('error-message');
+        const resultsContainer = document.getElementById('results-container');
+        const imageSearchSection = document.getElementById('image-search-section');
+        const textSearchSection = document.getElementById('text-search-section');
+        const multimodalSearchSection = document.getElementById('multimodal-search-section');
+        const queryTypeRadios = document.querySelectorAll('input[name="query_type"]');
+
+        function escapeHtml(str) {
+            return String(str || '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
+        }
+
+        function updateQuerySections() {
+            const queryType = document.querySelector('input[name="query_type"]:checked').value;
+            imageSearchSection.classList.toggle('hidden', queryType !== 'image');
+            textSearchSection.classList.toggle('hidden', queryType !== 'text');
+            multimodalSearchSection.classList.toggle('hidden', queryType !== 'multimodal');
+
+            document.getElementById('image-query').disabled = queryType !== 'image';
+            document.getElementById('text-query').disabled = queryType !== 'text';
+            document.getElementById('multimodal-image-query').disabled = queryType !== 'multimodal';
+            document.getElementById('multimodal-text-query').disabled = queryType !== 'multimodal';
+        }
+
+        queryTypeRadios.forEach(radio => radio.addEventListener('change', updateQuerySections));
+        updateQuerySections();
+
+        function renderResults(data) {
+            resultsContainer.innerHTML = '';
+            data.forEach(item => {
+                const encodedId = encodeURIComponent(item.canonical_id);
+                const isPanel = item.panel_idx !== undefined;
+                const imageUrl = isPanel
+                    ? `/panel_image/${encodedId}/${item.panel_idx}`
+                    : `/image/${encodedId}`;
+                const dialogueHtml = item.panel_dialogue && item.panel_dialogue.length
+                    ? `<div class="panel-dialogue"><strong>Dialogue:</strong><ul>${item.panel_dialogue.map(line => `<li>${escapeHtml(line)}</li>`).join('')}</ul></div>`
+                    : '';
+
+                const card = document.createElement('div');
+                card.className = `result-item ${isPanel ? 'panel-result' : 'page-result'}`;
+                card.innerHTML = `
+                    <div class="image-wrap">
+                        <img src="${imageUrl}" alt="${escapeHtml(item.canonical_id)}" loading="lazy">
+                    </div>
+                    <div class="content">
+                        <p class="score">#${item.rank} · cos ${item.similarity.toFixed(4)}</p>
+                        <p><strong>Comic:</strong> ${escapeHtml(item.comic_name || item.canonical_id)}</p>
+                        <p><strong>Page:</strong> ${escapeHtml(item.page_name || item.canonical_id)}${isPanel ? ` · <strong>Panel ${item.panel_idx + 1}</strong>` : ''}</p>
+                        ${item.panel_caption ? `<p class="panel-caption">${escapeHtml(item.panel_caption)}</p>` : ''}
+                        ${item.overall_summary && !isPanel ? `<p class="summary"><strong>Summary:</strong> ${escapeHtml(item.overall_summary)}</p>` : ''}
+                        ${item.panel_description ? `<p class="panel-description">${escapeHtml(item.panel_description)}</p>` : ''}
+                        ${dialogueHtml}
+                        ${item.page_text_preview ? `<p class="preview"><strong>Preview:</strong> ${escapeHtml(item.page_text_preview)}</p>` : ''}
+                        <div class="btn-row"></div>
+                    </div>
+                `;
+
+                const btnRow = card.querySelector('.btn-row');
+                const simBtn = document.createElement('button');
+                simBtn.className = 'find-similar-btn';
+                simBtn.textContent = isPanel ? 'Find Similar Panels' : 'Find Similar Pages';
+                simBtn.addEventListener('click', () => findSimilar(isPanel ? 'panel' : 'page', item.canonical_id, isPanel ? item.panel_idx : null));
+                btnRow.appendChild(simBtn);
+
+                if (isPanel) {
+                    const pageLink = document.createElement('button');
+                    pageLink.className = 'find-similar-btn';
+                    pageLink.textContent = 'Full Page';
+                    pageLink.addEventListener('click', () => window.open(`/image/${encodedId}`, '_blank'));
+                    btnRow.appendChild(pageLink);
+                }
+
+                resultsContainer.appendChild(card);
+            });
+        }
+
+        async function findSimilar(searchMode, canonicalId, panelIdx = null) {
+            loader.classList.remove('hidden');
+            errorMessage.classList.add('hidden');
+            resultsContainer.innerHTML = '';
+
+            const formData = new FormData();
+            formData.append('search_mode', searchMode);
+            formData.append('canonical_id', canonicalId);
+            formData.append('top_k', document.getElementById('top-k').value);
+            if (panelIdx !== null) {
+                formData.append('panel_idx', panelIdx);
+            }
+
+            try {
+                const response = await fetch('/search_similar', { method: 'POST', body: formData });
+                const data = await response.json();
+                loader.classList.add('hidden');
+                if (!response.ok) {
+                    errorMessage.textContent = data.error || 'Similar search failed.';
+                    errorMessage.classList.remove('hidden');
+                    return;
+                }
+                renderResults(data);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+            } catch (err) {
+                loader.classList.add('hidden');
+                errorMessage.textContent = `Request failed: ${err.message}`;
+                errorMessage.classList.remove('hidden');
+            }
+        }
+
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            loader.classList.remove('hidden');
+            errorMessage.classList.add('hidden');
+            resultsContainer.innerHTML = '';
+
+            const formData = new FormData(form);
+            try {
+                const response = await fetch('/search', { method: 'POST', body: formData });
+                const data = await response.json();
+                loader.classList.add('hidden');
+                if (!response.ok) {
+                    errorMessage.textContent = data.error || 'Search failed.';
+                    errorMessage.classList.remove('hidden');
+                    return;
+                }
+                if (!data.length) {
+                    errorMessage.textContent = 'No results found.';
+                    errorMessage.classList.remove('hidden');
+                    return;
+                }
+                renderResults(data);
+            } catch (err) {
+                loader.classList.add('hidden');
+                errorMessage.textContent = `Request failed: ${err.message}`;
+                errorMessage.classList.remove('hidden');
+            }
+        });
+    </script>
+</body>
+</html>

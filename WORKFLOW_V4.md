@@ -171,6 +171,9 @@ Run `src/version2/train_stage4.py` directly on `E:\v4_stage3_embeddings.zarr` wi
 set KMP_DUPLICATE_LIB_OK=TRUE && python src/version2/train_stage4.py --train_embeddings E:/v4_stage3_embeddings.zarr --train_metadata E:/v4_stage3_metadata.json --val_embeddings E:/v4_stage3_embeddings.zarr --val_metadata E:/v4_stage3_metadata.json --d_model 768 --batch_size 64 --epochs 20 --checkpoint_dir checkpoints/stage4_v4
 ```
 
-### Step 5 — Wire V4 Search UI & S3 Cleanup (`$0`)
-- Point `src/version2/interface/search_server_stage4.py` / `search_utils_vlm.py` at `google/embeddinggemma-2` query encoding (in `st-gemma2`) + `E:\v4_stage3_embeddings.zarr` / `E:\v4_stage4_embeddings.zarr` + `E:\vlm_cache_v4`.
+### Step 5 — Launch V4 Multimodal Comic Search UI (`st-gemma2`, `$0`)
+Launch `src/version2/interface/search_server_v4.py` (or double-click `src/version2/interface/run_v4_search.bat`) on `http://127.0.0.1:5005` — streams the `~4.91M` panels into `~9 GB` float16 RAM and encodes Text, Image, and Multimodal queries directly with `google/embeddinggemma-2` (no extra model training required!):
+```bat
+set KMP_DUPLICATE_LIB_OK=TRUE && python src/version2/interface/search_server_v4.py --zarr E:/v4_stage3_embeddings.zarr --metadata E:/v4_stage3_metadata.json --vlm-cache E:/vlm_cache_v4 --soft-tokens 140 --port 5005
+```
 - Optional S3 cleanup: delete temporary test prefixes (`s3://calibrecomics-extracted/lm_analysis_v4/` and `vlm_analysis_v4_*_test/`).

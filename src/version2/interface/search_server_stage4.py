@@ -16,6 +16,7 @@ from search_utils_vlm import (
     get_embedding_for_multimodal,
     get_embedding_for_text,
     get_panel_crop,
+    get_panel_flat_index,
     load_dataset,
     load_model,
     make_json_serializable,
@@ -135,6 +136,39 @@ def search():
         if search_mode == "page":
             results = find_similar_pages(DATASET, query_emb, top_k=12)
         elif search_mode == "panel":
+            results = find_similar_panels(DATASET, query_emb, top_k=12)
+        else:
+            return jsonify({"error": "Invalid search mode"}), 400
+
+        return jsonify(make_json_serializable(results))
+
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return jsonify({"error": f"Internal error: {e}"}), 500
+
+
+@app.route("/search_similar", methods=["POST"])
+def search_similar():
+    search_mode = request.form.get("search_mode")
+    canonical_id = request.form.get("canonical_id")
+    panel_idx = request.form.get("panel_idx")
+
+    try:
+        if search_mode == "page":
+            idx = DATASET["canonical_to_idx"].get(canonical_id)
+            if idx is None:
+                return jsonify({"error": f"Page {canonical_id} not found in database"}), 404
+            query_emb = DATASET["page_embs"][idx]
+            results = find_similar_pages(DATASET, query_emb, top_k=12)
+        elif search_mode == "panel":
+            if panel_idx is None or panel_idx == "":
+                return jsonify({"error": "No panel index provided"}), 400
+            p_idx = int(panel_idx)
+            idx = get_panel_flat_index(DATASET, canonical_id, p_idx)
+            if idx is None:
+                return jsonify({"error": f"Panel ({canonical_id}, {p_idx}) not found in database"}), 404
+            query_emb = DATASET["panel_embs"][idx]
             results = find_similar_panels(DATASET, query_emb, top_k=12)
         else:
             return jsonify({"error": "Invalid search mode"}), 400

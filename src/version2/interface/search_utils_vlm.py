@@ -11,13 +11,11 @@ import torch
 import torchvision.transforms as T
 import zarr
 from PIL import Image, ImageFile
-from transformers import AutoTokenizer
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 Image.MAX_IMAGE_PIXELS = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from stage3_panel_features_framework import PanelFeatureExtractor
 
 
 _TOKENIZER = None
@@ -26,14 +24,107 @@ _TOKENIZER = None
 def _get_tokenizer():
     global _TOKENIZER
     if _TOKENIZER is None:
+        from transformers import AutoTokenizer
         _TOKENIZER = AutoTokenizer.from_pretrained(
             "sentence-transformers/all-MiniLM-L6-v2"
         )
     return _TOKENIZER
 
 
-def load_model(checkpoint_path: str, device) -> PanelFeatureExtractor:
-    """Load the Stage 3 VLM model from checkpoint."""
+class EmbeddingGemma2QueryEncoder:
+    """Unified V4 query encoder backed by google/embeddinggemma-2 (Vision+Text)."""
+
+    def __init__(
+        self,
+        model_id: str = "google/embeddinggemma-2",
+        device="cuda",
+        soft_tokens: int = 140,
+        truncate_dim: int | None = None,
+        max_crop_side: int = 640,
+        local_files_only: bool = True,
+    ):
+        from sentence_transformers import SentenceTransformer
+
+        self.model_id = model_id
+        self.device = str(device)
+        self.soft_tokens = int(soft_tokens)
+        self.truncate_dim = truncate_dim if (truncate_dim and truncate_dim < 768) else None
+        self.max_crop_side = int(max_crop_side)
+
+        dtype = torch.bfloat16 if ("cuda" in self.device and torch.cuda.is_available()) else torch.float32
+        print(
+            f"Loading {model_id} (Vision+Text, soft_tokens={self.soft_tokens}, dim={truncate_dim or 768}, dtype={dtype})...",
+            flush=True,
+        )
+        self.model = SentenceTransformer(
+            model_id,
+            device=self.device,
+            model_kwargs={"dtype": dtype},
+            config_kwargs={"audio_config": None},
+            local_files_only=local_files_only,
+        )
+        proc = self.model[0].processor
+        proc.image_processor.max_soft_tokens = self.soft_tokens
+        proc.image_processor.image_seq_length = self.soft_tokens
+        if hasattr(proc, "image_seq_length"):
+            proc.image_seq_length = self.soft_tokens
+        print("EmbeddingGemma-2 V4 query encoder ready.", flush=True)
+
+    def _prepare_image(self, image_path: str) -> Image.Image:
+        im = Image.open(image_path).convert("RGB")
+        if self.max_crop_side > 0 and max(im.size) > self.max_crop_side:
+            im.thumbnail((self.max_crop_side, self.max_crop_side), Image.Resampling.LANCZOS)
+        return im
+
+    def _enc_kwargs(self, prompt_name: str | None = None) -> dict:
+        kw = {
+            "batch_size": 1,
+            "normalize_embeddings": True,
+            "show_progress_bar": False,
+            "convert_to_numpy": True,
+        }
+        if self.truncate_dim is not None:
+            kw["truncate_dim"] = self.truncate_dim
+        if prompt_name:
+            kw["prompt_name"] = prompt_name
+        return kw
+
+    def encode_text(self, text_query: str) -> np.ndarray:
+        emb = self.model.encode([text_query], **self._enc_kwargs(prompt_name="SearchQuery"))
+        return np.asarray(emb, dtype=np.float32).reshape(1, -1)
+
+    def encode_image(self, image_path: str) -> np.ndarray:
+        im = self._prepare_image(image_path)
+        emb = self.model.encode([im], **self._enc_kwargs())
+        return np.asarray(emb, dtype=np.float32).reshape(1, -1)
+
+    def encode_multimodal(self, image_path: str, text_query: str) -> np.ndarray:
+        im = self._prepare_image(image_path)
+        inp = {"text": f"<|image|> {text_query}" if text_query else "<|image|>", "image": im}
+        emb = self.model.encode([inp], **self._enc_kwargs())
+        return np.asarray(emb, dtype=np.float32).reshape(1, -1)
+
+
+def load_gemma2_model(
+    model_id: str = "google/embeddinggemma-2",
+    device="cuda",
+    soft_tokens: int = 140,
+    truncate_dim: int | None = None,
+    local_files_only: bool = True,
+) -> EmbeddingGemma2QueryEncoder:
+    return EmbeddingGemma2QueryEncoder(
+        model_id=model_id,
+        device=device,
+        soft_tokens=soft_tokens,
+        truncate_dim=truncate_dim,
+        local_files_only=local_files_only,
+    )
+
+
+def load_model(checkpoint_path: str, device):
+    """Load the legacy Stage 3 VLM model from checkpoint."""
+    from stage3_panel_features_framework import PanelFeatureExtractor
+
     print(f"Loading checkpoint: {checkpoint_path}", flush=True)
     checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     print("Instantiating PanelFeatureExtractor...", flush=True)
@@ -58,89 +149,120 @@ def load_model(checkpoint_path: str, device) -> PanelFeatureExtractor:
 def load_dataset(
     zarr_path: str,
     metadata_path: str,
-    manifest_path: str,
+    manifest_path: str | None = None,
     vlm_cache_dir: str = "E:/vlm_cache",
+    chunk_pages: int = 4096,
 ) -> dict:
     """
-    Load zarr + metadata + manifest into RAM.
-
-    Returns:
-      - metadata: list of dicts
-      - image_map: dict canonical_id -> absolute_image_path
-      - page_embs: (N, 512) mean-pooled page embeddings
-      - panel_embs: (M, 512) flat valid panel embeddings
-      - panel_meta: list[(canonical_id, panel_idx)]
+    Load zarr + metadata (+ optional manifest) into RAM efficiently using
+    chunked streaming into preallocated float16 arrays (~9 GB for 4.9M 768-d panels).
     """
-    print(f"Loading manifest: {manifest_path}", flush=True)
-    image_map = {}
-    with open(manifest_path, "r", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            image_map[row["canonical_id"]] = row["absolute_image_path"]
-
-    print(f"Loaded {len(image_map):,} manifest rows", flush=True)
     print(f"Loading metadata: {metadata_path}", flush=True)
     with open(metadata_path, "r", encoding="utf-8") as f:
         metadata = json.load(f)
-
     print(f"Loaded {len(metadata):,} metadata rows", flush=True)
+
+    # Prefer image_path stored directly in V4 metadata; fall back to manifest CSV if needed
+    image_map = {}
+    for row in metadata:
+        ip = row.get("image_path")
+        if ip:
+            image_map[row["canonical_id"]] = ip
+
+    if len(image_map) < len(metadata) and manifest_path and Path(manifest_path).exists():
+        print(f"Loading manifest fallback: {manifest_path}", flush=True)
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                image_map.setdefault(row["canonical_id"], row["absolute_image_path"])
+        print(f"Image map populated: {len(image_map):,} rows", flush=True)
+    else:
+        print(f"Resolved {len(image_map):,} image paths directly from metadata.", flush=True)
+
     print(f"Opening zarr: {zarr_path}", flush=True)
     root = zarr.open(zarr_path, mode="r")
 
-    # Align metadata with Zarr store if there is a mismatch
-    panel_masks_shape = root["panel_masks"].shape[0]
-    if len(metadata) > panel_masks_shape:
-        print(f"⚠️ Truncating metadata from {len(metadata):,} to {panel_masks_shape:,} to match Zarr shape.", flush=True)
-        metadata = metadata[:panel_masks_shape]
+    panel_masks_ds = root["panel_masks"]
+    n_zarr = panel_masks_ds.shape[0]
+    if len(metadata) > n_zarr:
+        print(f"⚠️ Truncating metadata from {len(metadata):,} to {n_zarr:,} to match Zarr shape.", flush=True)
+        metadata = metadata[:n_zarr]
+    n_pages = len(metadata)
 
-    # Support both Stage 3 (panel_embeddings) and Stage 4 (contextualized_panels + strip_embeddings)
     is_stage4 = "contextualized_panels" in root
-    if is_stage4:
-        print("Detected Stage 4 zarr format.", flush=True)
-        print("Reading contextualized panel embeddings into RAM...", flush=True)
-        panel_embeddings = root["contextualized_panels"][:]
-        print("Reading strip embeddings into RAM...", flush=True)
-        strip_embeddings = root["strip_embeddings"][:]
-    else:
-        print("Detected Stage 3 zarr format.", flush=True)
-        print("Reading panel embeddings into RAM...", flush=True)
-        panel_embeddings = root["panel_embeddings"][:]
-        strip_embeddings = None
-    print("Reading panel masks into RAM...", flush=True)
-    panel_masks = root["panel_masks"][:]
-
-    page_embs = []
-    panel_embs = []
-    panel_meta = []
-
-    print("Building page/panel indices...", flush=True)
-    for i, meta in enumerate(metadata):
-        valid_mask = panel_masks[i].astype(bool)
-        valid_panels = panel_embeddings[i][valid_mask]
-
-        if len(valid_panels) == 0:
-            page_embs.append(np.zeros(panel_embeddings.shape[-1], dtype=np.float32))
-            continue
-
-        # Use strip embedding for page-level search if available (Stage 4), else mean-pool
-        if strip_embeddings is not None:
-            page_embs.append(strip_embeddings[i].astype(np.float32))
-        else:
-            page_embs.append(valid_panels.mean(axis=0))
-
-        for panel_idx, emb in enumerate(valid_panels):
-            panel_embs.append(emb)
-            panel_meta.append((meta["canonical_id"], panel_idx))
-
+    panel_ds = root["contextualized_panels"] if is_stage4 else root["panel_embeddings"]
+    strip_ds = root["strip_embeddings"] if is_stage4 else None
+    boxes_ds = root["panel_boxes"] if "panel_boxes" in root else None
+    dim = int(panel_ds.shape[-1])
     print(
-        f"Dataset ready: {len(page_embs):,} pages, {len(panel_embs):,} panels",
+        f"Detected {'Stage 4' if is_stage4 else 'Stage 3'} zarr format "
+        f"(pages={n_pages:,}, dim={dim}, streaming chunks of {chunk_pages:,})...",
+        flush=True,
+    )
+
+    # Pass 1: Read compact boolean panel_masks to know exact flat panel count (~15 MB for 968K pages)
+    panel_masks = np.asarray(panel_masks_ds[:n_pages], dtype=bool)
+    total_panels = int(panel_masks.sum())
+    print(f"Preallocating float16 matrices: pages=({n_pages:,}, {dim}), panels=({total_panels:,}, {dim})...", flush=True)
+
+    page_embs = np.zeros((n_pages, dim), dtype=np.float16)
+    panel_embs = np.empty((total_panels, dim), dtype=np.float16)
+    panel_page_idx = np.empty((total_panels,), dtype=np.int32)
+    panel_slot_idx = np.empty((total_panels,), dtype=np.int16)
+    panel_boxes = np.empty((total_panels, 4), dtype=np.float32) if boxes_ds is not None else None
+
+    cursor = 0
+    for start in range(0, n_pages, chunk_pages):
+        end = min(start + chunk_pages, n_pages)
+        m_chunk = panel_masks[start:end]
+        p_chunk = np.asarray(panel_ds[start:end], dtype=np.float16)
+        b_chunk = np.asarray(boxes_ds[start:end], dtype=np.float32) if boxes_ds is not None else None
+        s_chunk = np.asarray(strip_ds[start:end], dtype=np.float16) if strip_ds is not None else None
+
+        # Page embeddings
+        if s_chunk is not None:
+            page_embs[start:end] = s_chunk
+        else:
+            counts = m_chunk.sum(axis=1, keepdims=True)
+            valid_rows = counts.squeeze(-1) > 0
+            if np.any(valid_rows):
+                masked_sum = (p_chunk[valid_rows].astype(np.float32) * m_chunk[valid_rows][..., None]).sum(axis=1)
+                mean_v = masked_sum / np.maximum(counts[valid_rows], 1)
+                norms = np.linalg.norm(mean_v, axis=1, keepdims=True) + 1e-8
+                page_embs[start:end][valid_rows] = (mean_v / norms).astype(np.float16)
+
+        # Flat valid panel embeddings (vectorized boolean indexing)
+        rel_pages, rel_slots = np.nonzero(m_chunk)
+        n_valid = len(rel_pages)
+        if n_valid > 0:
+            panel_embs[cursor : cursor + n_valid] = p_chunk[rel_pages, rel_slots]
+            panel_page_idx[cursor : cursor + n_valid] = rel_pages.astype(np.int32) + start
+            panel_slot_idx[cursor : cursor + n_valid] = rel_slots.astype(np.int16)
+            if panel_boxes is not None and b_chunk is not None:
+                panel_boxes[cursor : cursor + n_valid] = b_chunk[rel_pages, rel_slots]
+            cursor += n_valid
+
+    canonical_to_idx = {meta["canonical_id"]: i for i, meta in enumerate(metadata)}
+    # Fast page->panel offset map so we don't store a 5M-entry Python dict of tuples
+    page_panel_offsets = np.zeros(n_pages + 1, dtype=np.int64)
+    np.cumsum(panel_masks.sum(axis=1), out=page_panel_offsets[1:])
+
+    ram_gb = (page_embs.nbytes + panel_embs.nbytes + panel_page_idx.nbytes + panel_slot_idx.nbytes) / (1024 ** 3)
+    print(
+        f"Dataset ready: {n_pages:,} pages, {total_panels:,} panels, dim={dim} ({ram_gb:.2f} GB RAM)",
         flush=True,
     )
     return {
         "metadata": metadata,
         "image_map": image_map,
-        "page_embs": np.stack(page_embs).astype(np.float32),
-        "panel_embs": np.stack(panel_embs).astype(np.float32),
-        "panel_meta": panel_meta,
+        "page_embs": page_embs,
+        "panel_embs": panel_embs,
+        "panel_page_idx": panel_page_idx,
+        "panel_slot_idx": panel_slot_idx,
+        "panel_boxes": panel_boxes,
+        "page_panel_offsets": page_panel_offsets,
+        "canonical_to_idx": canonical_to_idx,
+        "dim": dim,
+        "zarr_attrs": dict(root.attrs),
         "vlm_cache_dir": Path(vlm_cache_dir),
     }
 
@@ -191,14 +313,32 @@ def _get_panels(vlm_data: dict) -> list:
     panels = vlm_data.get("panels") or []
     if isinstance(panels, dict):
         panels = list(panels.values())
-    return panels if isinstance(panels, list) else []
+    if not isinstance(panels, list):
+        return []
+    # Match precompute_stage3_gemma2_v4.py ordering (sorted by panel_number)
+    if panels and isinstance(panels[0], dict) and "panel_number" in panels[0]:
+        try:
+            panels = sorted(panels, key=lambda p: int(p.get("panel_number", 0)))
+        except Exception:
+            pass
+    return panels
 
 
 def _panel_text(panel: dict) -> str:
     parts = []
+    cap = _to_text(panel.get("caption")).strip()
     desc = _to_text(panel.get("description")).strip()
+    if cap and cap.lower() != desc.lower():
+        parts.append(cap)
     if desc:
         parts.append(desc)
+    # V4 schema: speakers[{character, dialogue}]
+    for sp in (panel.get("speakers") or []):
+        if isinstance(sp, dict):
+            txt = _to_text(sp.get("dialogue")).strip()
+            if txt:
+                parts.append(txt)
+    # Legacy V2 schema: text_content[{speaker, text}]
     for tc in (panel.get("text_content") or []):
         if not isinstance(tc, dict):
             continue
@@ -210,17 +350,31 @@ def _panel_text(panel: dict) -> str:
 
 def _panel_dialogue_lines(panel: dict) -> list:
     lines = []
-    for tc in (panel.get("text_content") or []):
-        if not isinstance(tc, dict):
+    # V4 schema: speakers[{character, dialogue, speech_type}]
+    for sp in (panel.get("speakers") or []):
+        if not isinstance(sp, dict):
             continue
-        txt = _to_text(tc.get("text")).strip()
+        txt = _to_text(sp.get("dialogue")).strip()
         if not txt:
             continue
-        speaker = _to_text(tc.get("speaker")).strip()
-        if speaker:
-            lines.append(f"{speaker}: {txt}")
+        who = _to_text(sp.get("character")).strip()
+        if who and who.lower() != "unknown":
+            lines.append(f"{who}: {txt}")
         else:
             lines.append(txt)
+    # Legacy V2 schema fallback
+    if not lines:
+        for tc in (panel.get("text_content") or []):
+            if not isinstance(tc, dict):
+                continue
+            txt = _to_text(tc.get("text")).strip()
+            if not txt:
+                continue
+            speaker = _to_text(tc.get("speaker")).strip()
+            if speaker:
+                lines.append(f"{speaker}: {txt}")
+            else:
+                lines.append(txt)
     return lines
 
 
@@ -254,11 +408,13 @@ def _enrich_result(dataset: dict, result: dict) -> dict:
         panels = _get_panels(vlm_data)
         idx = enriched["panel_idx"]
         if 0 <= idx < len(panels) and isinstance(panels[idx], dict):
+            enriched["panel_caption"] = _to_text(panels[idx].get("caption")).strip()
             enriched["panel_text"] = _panel_text(panels[idx])
             enriched["panel_description"] = _to_text(panels[idx].get("description")).strip()
             enriched["panel_dialogue"] = _panel_dialogue_lines(panels[idx])
             enriched["panel_box"] = panels[idx].get("box_2d")
         else:
+            enriched["panel_caption"] = ""
             enriched["panel_text"] = ""
             enriched["panel_description"] = ""
             enriched["panel_dialogue"] = []
@@ -269,36 +425,61 @@ def _enrich_result(dataset: dict, result: dict) -> dict:
     return enriched
 
 
+def get_panel_flat_index(dataset: dict, canonical_id: str, panel_idx: int) -> int | None:
+    """Resolve (canonical_id, panel_idx) -> flat index in dataset['panel_embs'] in O(1)."""
+    page_idx = dataset["canonical_to_idx"].get(canonical_id)
+    if page_idx is None:
+        return None
+    offsets = dataset["page_panel_offsets"]
+    start = int(offsets[page_idx])
+    end = int(offsets[page_idx + 1])
+    for flat_idx in range(start, end):
+        if int(dataset["panel_slot_idx"][flat_idx]) == panel_idx:
+            return flat_idx
+    if 0 <= panel_idx < (end - start):
+        return start + panel_idx
+    return None
+
+
 def get_panel_crop(dataset: dict, canonical_id: str, panel_idx: int):
     """Return a PIL crop for a panel result, or None if unavailable."""
     image_path = dataset["image_map"].get(canonical_id)
     if not image_path or not Path(image_path).exists():
         return None
 
-    vlm_data = _load_vlm_json(dataset, canonical_id)
-    panels = _get_panels(vlm_data)
-    if panel_idx < 0 or panel_idx >= len(panels):
-        return None
+    box_norm_01 = None
+    # Fast path: use precomputed panel_boxes from V4 Zarr if available
+    if dataset.get("panel_boxes") is not None:
+        flat_idx = get_panel_flat_index(dataset, canonical_id, panel_idx)
+        if flat_idx is not None:
+            b = dataset["panel_boxes"][flat_idx]
+            if b[2] > b[0] and b[3] > b[1]:
+                box_norm_01 = [float(b[0]), float(b[1]), float(b[2]), float(b[3])]
 
-    panel = panels[panel_idx]
-    if not isinstance(panel, dict):
-        return None
-
-    box_2d = panel.get("box_2d")
-    if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
-        return None
-
-    try:
-        y1, x1, y2, x2 = [float(v) if v is not None else 0.0 for v in box_2d]
-    except (TypeError, ValueError):
-        return None
+    if box_norm_01 is None:
+        vlm_data = _load_vlm_json(dataset, canonical_id)
+        panels = _get_panels(vlm_data)
+        if panel_idx < 0 or panel_idx >= len(panels):
+            return None
+        panel = panels[panel_idx]
+        if not isinstance(panel, dict):
+            return None
+        box_2d = panel.get("box_2d")
+        if not isinstance(box_2d, (list, tuple)) or len(box_2d) != 4:
+            return None
+        try:
+            y1, x1, y2, x2 = [float(v) if v is not None else 0.0 for v in box_2d]
+            box_norm_01 = [y1 / 1000.0, x1 / 1000.0, y2 / 1000.0, x2 / 1000.0]
+        except (TypeError, ValueError):
+            return None
 
     image = Image.open(image_path).convert("RGB")
     page_w, page_h = image.size
-    px1 = max(0, int(x1 / 1000.0 * page_w))
-    py1 = max(0, int(y1 / 1000.0 * page_h))
-    px2 = min(page_w, int(x2 / 1000.0 * page_w))
-    py2 = min(page_h, int(y2 / 1000.0 * page_h))
+    y1, x1, y2, x2 = box_norm_01
+    px1 = max(0, int(x1 * page_w))
+    py1 = max(0, int(y1 * page_h))
+    px2 = min(page_w, int(x2 * page_w))
+    py2 = min(page_h, int(y2 * page_h))
 
     if px2 <= px1 or py2 <= py1:
         return None
@@ -308,11 +489,14 @@ def get_panel_crop(dataset: dict, canonical_id: str, panel_idx: int):
 
 def get_embedding_for_text(model, text_query: str, device) -> np.ndarray:
     """
-    Encode text query using model.encode_text_only().
+    Encode text query using EmbeddingGemma-2 or legacy PanelFeatureExtractor.
 
     Returns:
-        (1, 512) numpy array
+        (1, D) numpy array
     """
+    if isinstance(model, EmbeddingGemma2QueryEncoder):
+        return model.encode_text(text_query)
+
     tokenizer = _get_tokenizer()
     enc = tokenizer(
         [text_query],
@@ -331,11 +515,15 @@ def get_embedding_for_text(model, text_query: str, device) -> np.ndarray:
 
 def get_embedding_for_image(model, image_path: str, device) -> tuple:
     """
-    Encode image query with the full Stage 3 model.
+    Encode image query using EmbeddingGemma-2 or legacy Stage 3 model.
 
     Returns:
-        (panel_emb, page_emb), both (1, 512)
+        (panel_emb, page_emb), both (1, D)
     """
+    if isinstance(model, EmbeddingGemma2QueryEncoder):
+        emb_np = model.encode_image(image_path)
+        return emb_np, emb_np
+
     transform = T.Compose(
         [
             T.Resize((224, 224)),
@@ -376,11 +564,15 @@ def get_embedding_for_image(model, image_path: str, device) -> tuple:
 
 def get_embedding_for_multimodal(model, image_path: str, text_query: str, device) -> tuple:
     """
-    Encode a combined image+text query with the fused Stage 3 model.
+    Encode a combined image+text query using EmbeddingGemma-2 or legacy Stage 3 model.
 
     Returns:
-        (panel_emb, page_emb), both (1, 512)
+        (panel_emb, page_emb), both (1, D)
     """
+    if isinstance(model, EmbeddingGemma2QueryEncoder):
+        emb_np = model.encode_multimodal(image_path, text_query)
+        return emb_np, emb_np
+
     transform = T.Compose(
         [
             T.Resize((224, 224)),
@@ -421,7 +613,7 @@ def get_embedding_for_multimodal(model, image_path: str, text_query: str, device
 
 def cosine_search(query_emb: np.ndarray, database_embs: np.ndarray, top_k: int = 12) -> tuple:
     """
-    Batched cosine similarity search.
+    Memory-efficient batched cosine similarity search (supports float16 DB matrices).
 
     Returns:
         (top_indices, top_similarities)
@@ -429,16 +621,17 @@ def cosine_search(query_emb: np.ndarray, database_embs: np.ndarray, top_k: int =
     q = query_emb.reshape(1, -1).astype(np.float32)
     q = q / (np.linalg.norm(q, axis=1, keepdims=True) + 1e-8)
 
-    chunk_size = 50000
-    all_scores = np.empty(database_embs.shape[0], dtype=np.float32)
+    chunk_size = 65536
+    n_rows = database_embs.shape[0]
+    all_scores = np.empty(n_rows, dtype=np.float32)
 
-    for start in range(0, database_embs.shape[0], chunk_size):
-        end = min(start + chunk_size, database_embs.shape[0])
-        batch = database_embs[start:end]
-        batch = batch / (np.linalg.norm(batch, axis=1, keepdims=True) + 1e-8)
-        all_scores[start:end] = np.dot(batch, q.T).squeeze(-1)
+    for start in range(0, n_rows, chunk_size):
+        end = min(start + chunk_size, n_rows)
+        batch = database_embs[start:end].astype(np.float32, copy=False)
+        norms = np.linalg.norm(batch, axis=1, keepdims=True) + 1e-8
+        all_scores[start:end] = (batch @ q.T).squeeze(-1) / norms.squeeze(-1)
 
-    top_k = min(top_k, len(all_scores))
+    top_k = min(top_k, n_rows)
     top_idx = np.argpartition(all_scores, -top_k)[-top_k:]
     top_idx = top_idx[np.argsort(all_scores[top_idx])[::-1]]
     return top_idx, all_scores[top_idx]
@@ -465,14 +658,20 @@ def find_similar_pages(dataset: dict, query_emb: np.ndarray, top_k: int = 12) ->
 def find_similar_panels(dataset: dict, query_emb: np.ndarray, top_k: int = 12) -> list:
     """Search panel embeddings."""
     top_idx, top_scores = cosine_search(query_emb, dataset["panel_embs"], top_k)
+    metadata = dataset["metadata"]
+    page_idxs = dataset["panel_page_idx"]
+    slot_idxs = dataset["panel_slot_idx"]
     results = []
     for rank, (idx, sim) in enumerate(zip(top_idx, top_scores), 1):
-        canonical_id, panel_idx = dataset["panel_meta"][int(idx)]
+        flat_i = int(idx)
+        page_i = int(page_idxs[flat_i])
+        panel_i = int(slot_idxs[flat_i])
+        canonical_id = metadata[page_i]["canonical_id"]
         results.append(
             {
                 "rank": rank,
                 "canonical_id": canonical_id,
-                "panel_idx": int(panel_idx),
+                "panel_idx": panel_i,
                 "similarity": float(sim),
             }
         )
