@@ -154,15 +154,40 @@ def discover_pages(
                     break
         print(f"Loaded {len(raw_entries):,} sample pages from {sample_jsonl}", flush=True)
     elif vlm_cache_dir is not None:
+        # Fast O(N) single pass over boxes_jsonl: avoids a 15-30 min rglob over 968K HDD files
+        # and guarantees 100% deterministic Zarr row indexing across --resume runs.
         t0 = time.time()
-        json_paths = sorted(vlm_cache_dir.rglob("*.json"))
-        if limit:
-            json_paths = json_paths[:limit]
-        for jp in json_paths:
-            rel = jp.relative_to(vlm_cache_dir).as_posix()
-            cid = rel[:-5] if rel.lower().endswith(".json") else rel
-            raw_entries.append({"canonical_id": cid, "source_type": "file", "json_path": str(jp)})
-        print(f"Discovered {len(raw_entries):,} V4 JSON files under {vlm_cache_dir} in {time.time() - t0:.1f}s", flush=True)
+        pages: List[Dict] = []
+        seen_cids = set()
+        dupes = 0
+        with open(boxes_jsonl, "r", encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                d = json.loads(line)
+                cid = str(d.get("canonical_id") or "")
+                ip = d.get("image_path")
+                if not cid or not ip:
+                    continue
+                if cid in seen_cids:
+                    dupes += 1
+                    continue
+                seen_cids.add(cid)
+                jp = vlm_cache_dir / f"{cid}.json"
+                pages.append({
+                    "canonical_id": cid,
+                    "source_type": "file",
+                    "json_path": str(jp),
+                    "image_path": ip,
+                })
+                if limit and len(pages) >= limit:
+                    break
+        print(
+            f"Indexed {len(pages):,} unique V4 pages from {boxes_jsonl.name} "
+            f"(skipped {dupes:,} duplicate canonical_ids) in {time.time() - t0:.1f}s",
+            flush=True,
+        )
+        return pages, {}
     else:
         raise ValueError("Must specify either --vlm_cache_dir or --sample_jsonl")
 
